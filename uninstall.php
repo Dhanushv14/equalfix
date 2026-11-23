@@ -25,10 +25,27 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 // The statement draft page goes with its record (T1-13):
 // purging the record but leaving the page orphaned it, and
 // the next Generate — seeing no record — created a second
-// draft page beside the orphan.
+// draft page beside the orphan. Guard added with exact
+// restore (ET-032, 2026-11-22): the page is deleted only
+// while it is still recognisably the generated draft — still
+// a draft, or published with its generated content untouched
+// (the record stores a hash of the generated content). A
+// page the owner published AND edited is their content now:
+// it stays, and only the record below is deleted. Records
+// from before the hash existed carry no hash, so for them a
+// published page is kept on the same reasoning.
 $equalfix_statement = get_option( 'equalfix_statement', array() );
 if ( is_array( $equalfix_statement ) && ! empty( $equalfix_statement['page_id'] ) ) {
-	wp_delete_post( (int) $equalfix_statement['page_id'], true );
+	$equalfix_statement_page = get_post( (int) $equalfix_statement['page_id'] );
+	if ( $equalfix_statement_page ) {
+		$equalfix_statement_delete = in_array( $equalfix_statement_page->post_status, array( 'draft', 'auto-draft' ), true );
+		if ( ! $equalfix_statement_delete && ! empty( $equalfix_statement['content_hash'] ) ) {
+			$equalfix_statement_delete = md5( (string) $equalfix_statement_page->post_content ) === (string) $equalfix_statement['content_hash'];
+		}
+		if ( $equalfix_statement_delete ) {
+			wp_delete_post( (int) $equalfix_statement['page_id'], true );
+		}
+	}
 }
 
 $options = array(
@@ -90,9 +107,49 @@ $options = array(
 	'equalfix_pro_db_version',
 	'equalfix_pro_skip_records',
 	'equalfix_pro_last_generation',
+	// The exact-restore snapshots (ET-032): the restore pass
+	// below reads this store and runs BEFORE this list is
+	// deleted — deleting the free plugin wipes Pro's data, so
+	// it also owes Pro's library write-backs their originals.
+	'equalfix_pro_alt_originals',
 	'equalfix_pro_autoupdate_defaulted',
 	'equalfix_pro_autoupdate_notice',
 );
+
+// Exact restore (ET-032, 2026-11-22): Pro's library write-back
+// saved approved alt text into attachments' own meta, after
+// first recording the value it replaced in
+// equalfix_pro_alt_originals. Deleting the free plugin removes
+// the whole product, so it runs the same restore Pro's own
+// uninstall runs, BEFORE the purge below deletes the snapshot
+// store. Self-contained copy of the same routine (uninstall
+// runs standalone; the plugins' classes are not loaded).
+// User-edit-wins: an attachment whose current alt no longer
+// equals the value Pro wrote was changed by someone else
+// after Pro, and their value is left untouched.
+$equalfix_alt_originals = get_option( 'equalfix_pro_alt_originals', array() );
+if ( is_array( $equalfix_alt_originals ) ) {
+	foreach ( $equalfix_alt_originals as $equalfix_att_id => $equalfix_entry ) {
+		if ( ! is_array( $equalfix_entry ) || ! isset( $equalfix_entry['written_alt'] ) ) {
+			continue;
+		}
+		$equalfix_att_id = (int) $equalfix_att_id;
+		if ( ! get_post( $equalfix_att_id ) ) {
+			continue; // Attachment is gone: nothing to restore.
+		}
+		$equalfix_current = get_post_meta( $equalfix_att_id, '_wp_attachment_image_alt', true );
+		if ( $equalfix_current !== (string) $equalfix_entry['written_alt'] ) {
+			continue; // Edited after Pro's write: the newer value wins.
+		}
+		if ( ! empty( $equalfix_entry['original_existed'] ) ) {
+			update_post_meta( $equalfix_att_id, '_wp_attachment_image_alt', isset( $equalfix_entry['original_alt'] ) ? (string) $equalfix_entry['original_alt'] : '' );
+		} else {
+			// No alt row existed before Pro: exact restore is
+			// removing the row Pro created, not emptying it.
+			delete_post_meta( $equalfix_att_id, '_wp_attachment_image_alt' );
+		}
+	}
+}
 
 foreach ( $options as $option ) {
 	delete_option( $option );

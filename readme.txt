@@ -4,7 +4,7 @@ Tags: accessibility, a11y, alt text, aria, wcag
 Requires at least: 6.0
 Tested up to: 7.1.4
 Requires PHP: 7.4
-Stable tag: 1.15.0
+Stable tag: 1.16.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -120,6 +120,10 @@ No overlay loads on your pages, and nothing is fetched from EqualFix's servers w
 
 Yes. The audit reads your finished public pages, which is the same HTML your visitors receive. It works the same whether a page was built with the block editor, Elementor or another builder, and the fixes apply to that rendered output.
 
+= What happens if I delete the plugin? =
+
+Your site goes back to how it was. EqualFix keeps a record of the original alt text before it saves approved wording into your media library, and deleting the plugin restores that original text on every image it changed. Images you edited yourself after a fix keep your edit. All other fixes are applied at page load only, so they stop with the plugin. The plugin's own settings and data are removed on delete. Deactivating the plugin keeps your data and changes nothing on your site.
+
 = What happens if I cancel Pro or delete the plugin? =
 
 Fixes exist only while the plugin is active, because they are applied as your pages render. Nothing is written into your theme files or your content. Deactivate the plugin and your site's original output returns at once. Delete it and every fix and all of EqualFix's stored data are removed, so a reinstall starts completely fresh. If Pro is cancelled, the site returns to the free plugin: fixes that need Pro stop applying, and rules you already wrote keep working.
@@ -149,6 +153,10 @@ The only exceptions are the owner-initiated calls described under External Servi
 6. History. Every scan on record, with the issues trend over time. Pro adds scheduled monitoring and the dated PDF remediation report from this tab.
 
 == Changelog ==
+
+= 1.16.0 =
+* The accessibility statement draft page is now removed on uninstall only while it is still the draft the plugin generated. A statement page you published or edited yourself is left in place.
+* Fixes, audit results and settings are otherwise unchanged.
 
 = 1.15.0 =
 * New Fix controls card on the Overview: a progress ring and two switches. Free fixes turns on every free fix type at once. Pro fixes does the same for the Pro fix set when a licence is active.

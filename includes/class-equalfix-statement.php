@@ -35,7 +35,7 @@ class EqualFix_Statement {
 	/**
 	 * The stored statement record.
 	 *
-	 * @return array { page_id, source_total, source_time, generated_at, html }
+	 * @return array { page_id, source_total, source_time, generated_at, html, content_hash }
 	 */
 	public static function record() {
 		$rec = get_option( self::OPTION, null );
@@ -113,12 +113,13 @@ class EqualFix_Statement {
 			return array( 'ok' => false, 'message' => __( 'Your statement draft already exists — use Refresh to rebuild it from the latest audit, or edit the draft directly.', 'equalfix' ) );
 		}
 		$html = self::build_html( $audit );
+		$content = '<!-- wp:shortcode -->[equalfix_statement]<!-- /wp:shortcode -->';
 		$page_id = wp_insert_post(
 			array(
 				'post_type'    => 'page',
 				'post_status'  => 'draft',
 				'post_title'   => __( 'Accessibility Statement', 'equalfix' ),
-				'post_content' => '<!-- wp:shortcode -->[equalfix_statement]<!-- /wp:shortcode -->',
+				'post_content' => $content,
 			),
 			true
 		);
@@ -133,6 +134,12 @@ class EqualFix_Statement {
 				'source_time'  => isset( $audit['time'] ) ? (string) $audit['time'] : '',
 				'generated_at' => current_time( 'mysql' ),
 				'html'         => $html,
+				// Exact restore (ET-032): hash of the generated
+				// page content, so uninstall can tell the draft
+				// we made from a page the owner has since made
+				// their own. Only the untouched generated page
+				// is deleted with the record; an edited one stays.
+				'content_hash' => md5( $content ),
 			),
 			false
 		);
