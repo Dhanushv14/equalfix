@@ -51,6 +51,10 @@ if ( is_array( $equalfix_statement ) && ! empty( $equalfix_statement['page_id'] 
 $options = array(
 	'equalfix_settings',
 	'equalfix_audit_results',
+	// The free client report's monthly download counter
+	// (1.17.0): data like everything else, so it goes with
+	// the rest and a reinstall starts the count again.
+	'equalfix_report_downloads',
 	'equalfix_audit_history',
 	'equalfix_dismissed_findings',
 	'equalfix_db_version',

@@ -2780,6 +2780,133 @@ class EqualFix_Settings {
 		add_action( 'admin_init', array( $this, 'maybe_continue_audit' ), 2 );
 		add_action( 'admin_enqueue_scripts', array( $this, 'assets' ) );
 		add_action( 'wp_ajax_equalfix_fragment', array( $this, 'ajax_fragment' ) );
+		add_action( 'admin_post_equalfix_report', array( $this, 'download_report' ) );
+	}
+
+	/**
+	 * Stream the free client report PDF (free client report
+	 * batch, 2026-11-24). Mirrors the Pro report download's
+	 * shape — capability check, its own nonce, output buffers
+	 * drained before the headers so the streamed bytes are
+	 * exactly the built PDF — with the free cap in front of
+	 * it: free sites get EqualFix_Report::FREE_LIMIT downloads
+	 * per calendar month in the site's timezone, resetting on
+	 * the 1st; an active Pro licence is unlimited and never
+	 * touches the counter. Refusals go back to the Overview
+	 * with a plain notice — never a silent wall.
+	 */
+	public function download_report() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do that.', 'equalfix' ) );
+		}
+		check_admin_referer( 'equalfix_report' );
+		if ( ! class_exists( 'EqualFix_Report' ) ) {
+			$this->redirect_error( 'overview', __( 'The report is unavailable right now. Please try again.', 'equalfix' ) );
+		}
+		$avail = EqualFix_Report::availability();
+		if ( empty( $avail['available'] ) ) {
+			if ( 'incomplete' === $avail['reason'] ) {
+				$this->redirect_error( 'overview', __( 'Your last check did not finish, so there is no completed check to build a report from yet. Run the check again, then download the report.', 'equalfix' ) );
+			} elseif ( 'failed' === $avail['reason'] ) {
+				$this->redirect_error( 'overview', __( 'Your last check could not read any pages, so there is nothing to report yet. Run the check again, then download the report.', 'equalfix' ) );
+			}
+			$this->redirect_error( 'overview', __( 'There is no completed check to build a report from yet. Run a check first, then download the report.', 'equalfix' ) );
+		}
+		$pro        = self::pro_state();
+		$pro_active = ! empty( $pro['licence_active'] );
+		if ( ! $pro_active ) {
+			// Persist the month rollover on every request, so
+			// a stale month never lingers once anyone asks.
+			$state = EqualFix_Report::download_state( true );
+			if ( $state['remaining'] < 1 ) {
+				$this->redirect_error( 'overview', __( 'You have used your 5 free reports for this month. The free count resets on the 1st of next month. Pro includes unlimited reports.', 'equalfix' ) );
+			}
+		}
+		$pdf = EqualFix_Report::build();
+		if ( ! is_string( $pdf ) || '' === $pdf ) {
+			$this->redirect_error( 'overview', __( 'The report could not be built. Run a check and try again.', 'equalfix' ) );
+		}
+		if ( ! $pro_active ) {
+			// Counted only now, when the PDF is really served.
+			EqualFix_Report::record_download();
+		}
+		$filename = 'accessibility-check-' . gmdate( 'Y-m-d' ) . '.pdf';
+		// The streamed bytes must be exactly the built PDF:
+		// drain every buffer level before the headers go out
+		// (same guard as the Pro report download).
+		while ( ob_get_level() > 0 ) {
+			ob_end_clean();
+		}
+		nocache_headers();
+		header( 'Content-Type: application/pdf' );
+		header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+		header( 'Content-Length: ' . strlen( $pdf ) );
+		echo $pdf; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		exit;
+	}
+
+	/**
+	 * The client report download block (free client report
+	 * batch, 2026-11-24): the download form with the month's
+	 * remaining free count beside it, or the plain state that
+	 * replaces both — no completed check yet, or the month's
+	 * free reports used up, with the reset date and the Pro
+	 * pointer named. Shown on the Overview and the Issues
+	 * tab. Pro-active sites see the button alone: reports
+	 * are unlimited there and no count is shown.
+	 */
+	private function render_report_download() {
+		if ( ! class_exists( 'EqualFix_Report' ) ) {
+			return;
+		}
+		$avail      = EqualFix_Report::availability();
+		$pro        = self::pro_state();
+		$pro_active = ! empty( $pro['licence_active'] );
+		?>
+		<div class="equalfix-report-download">
+			<?php if ( empty( $avail['available'] ) ) : ?>
+				<button type="button" class="button" disabled="disabled"><?php esc_html_e( 'Download client report (PDF)', 'equalfix' ); ?></button>
+				<p class="description">
+				<?php
+				if ( 'incomplete' === $avail['reason'] ) {
+					esc_html_e( 'Your last check did not finish, so there is no completed check to build a report from yet. Run the check again.', 'equalfix' );
+				} elseif ( 'failed' === $avail['reason'] ) {
+					esc_html_e( 'Your last check could not read any pages, so there is nothing to report yet. Run the check again.', 'equalfix' );
+				} else {
+					esc_html_e( 'Run a check first: the report is built from your latest completed check.', 'equalfix' );
+				}
+				?>
+				</p>
+			<?php elseif ( $pro_active ) : ?>
+				<?php $this->render_report_download_form(); ?>
+			<?php else : ?>
+				<?php $state = EqualFix_Report::download_state(); ?>
+				<?php if ( $state['remaining'] > 0 ) : ?>
+					<?php $this->render_report_download_form(); ?>
+					<p class="description"><?php echo esc_html( sprintf( /* translators: %d: free reports remaining this month */ __( '%d of your 5 free reports left this month.', 'equalfix' ), $state['remaining'] ) ); ?></p>
+				<?php else : ?>
+					<p><?php esc_html_e( 'You have used your 5 free reports for this month. The free count resets on the 1st of next month.', 'equalfix' ); ?></p>
+					<p><?php esc_html_e( 'Pro includes unlimited reports.', 'equalfix' ); ?> <a class="button button-small" href="<?php echo esc_url( apply_filters( 'equalfix_pro_url', 'https://equalfix.com/pricing' ) ); ?>" target="_blank" rel="noopener"><?php esc_html_e( 'See Pro plans', 'equalfix' ); ?></a></p>
+				<?php endif; ?>
+			<?php endif; ?>
+		</div>
+		<?php
+	}
+
+	/**
+	 * The report download form itself: a plain POST to the
+	 * admin-post handler. A file download cannot ride the
+	 * fragment/AJAX mechanism, so this form deliberately
+	 * stays a normal submit.
+	 */
+	private function render_report_download_form() {
+		?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="equalfix-report-form">
+			<input type="hidden" name="action" value="equalfix_report">
+			<?php wp_nonce_field( 'equalfix_report' ); ?>
+			<button type="submit" class="button"><?php esc_html_e( 'Download client report (PDF)', 'equalfix' ); ?></button>
+		</form>
+		<?php
 	}
 
 	/**
@@ -6096,6 +6223,7 @@ class EqualFix_Settings {
 					<h3><?php esc_html_e( 'Run an audit first', 'equalfix' ); ?></h3>
 					<p><?php esc_html_e( 'There are no audit results yet. Run your first audit and this tab fills with what it finds.', 'equalfix' ); ?></p>
 					<?php $this->render_audit_form(); ?>
+					<?php $this->render_report_download(); ?>
 				</div>
 				<?php
 			}
@@ -6280,6 +6408,8 @@ class EqualFix_Settings {
 			<div class="notice notice-warning inline"><p><?php echo esc_html( $note ); ?></p></div>
 			<?php
 		}
+
+		$this->render_report_download();
 
 		// View resolution: an explicit ?view= wins, then the
 		// view a legacy route implied, then the shipped
@@ -10014,6 +10144,7 @@ class EqualFix_Settings {
 				<p class="eqd-hero-meta"><span class="eqd-meta-chip"><?php echo esc_html( $host ); ?></span><span class="eqd-meta-chip"><?php esc_html_e( 'Scans up to 25 public pages', 'equalfix' ); ?></span><span class="eqd-meta-chip"><?php esc_html_e( 'Usually under a minute', 'equalfix' ); ?></span></p>
 			</div>
 		</div>
+		<?php $this->render_report_download(); ?>
 		<?php // Toggles batch: the fix control box's empty state — no ring and no switches until an audit exists to count and to fix. ?>
 		<div class="eqf-fixctl eqf-fixctl-empty">
 			<div class="eqf-fixctl-main">
@@ -10860,6 +10991,7 @@ class EqualFix_Settings {
 					<a class="button eqd-btn-ghost" href="<?php echo esc_url( $this->tab_url( 'issues' ) ); ?>"><?php esc_html_e( 'View issues', 'equalfix' ); ?></a>
 					<a class="button eqd-btn-ghost" href="<?php echo esc_url( $this->tab_url( 'settings' ) ); ?>"><?php esc_html_e( 'Plugin settings', 'equalfix' ); ?></a>
 				</div>
+				<?php $this->render_report_download(); ?>
 				<p class="eqd-hero-meta">
 					<span class="eqd-meta-chip"><?php echo esc_html( $host ); ?></span>
 					<span class="eqd-meta-chip"><?php echo esc_html( sprintf( __( 'Last scan %s ago', 'equalfix' ), human_time_diff( $scan_ts, current_time( 'timestamp' ) ) ) ); ?></span>
