@@ -8,6 +8,15 @@
  * on what each kind of issue can mean for visitors, and the
  * detailed findings exactly as the check found them.
  *
+ * Since 1.18.0 the report uses the designed layout the owner
+ * approved (2026-11-30): a branded summary with stat cards, an
+ * issues-by-type bar chart and a share-of-issues donut, the real
+ * EqualFix logo in the header band, and clickable links to
+ * equalfix.com in the band, in every page footer, and at the end
+ * of the About box. The download offers two variants: 'summary'
+ * (the summary pages only) and 'full' (summary plus the detailed
+ * findings). Either variant counts once against the free cap.
+ *
  * Plain language is a hard rule here, not a style choice: the
  * report carries NO WCAG codes, NO severity labels, NO HTML
  * snippets and NO internal identifiers. One finding explanation
@@ -427,13 +436,116 @@ class EqualFix_Report {
 		return __( 'This report is printed in a basic Latin font. Text written in other scripts, and some accented characters, may be simplified or omitted in the PDF.', 'equalfix' );
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* Designed layout (1.18.0).                                          */
+	/* ------------------------------------------------------------------ */
+
+	/**
+	 * The brand palette, taken from the plugin's own admin
+	 * CSS. Blue is the primary colour, amber (yellow) the
+	 * secondary. Nothing outside this family is used.
+	 *
+	 * @return array name => hex.
+	 */
+	private static function palette() {
+		return array(
+			'navy'       => '#0f172a',
+			'deep_navy'  => '#132a63',
+			'blue'       => '#1d4ed8',
+			'blue2'      => '#205fde',
+			'amber'      => '#f59e0b',
+			'amber_lt'   => '#fcd34d',
+			'amber_dk'   => '#b45309',
+			'emerald'    => '#059669',
+			'coral'      => '#be123c',
+			'slate'      => '#334155',
+			'slate_soft' => '#64748b',
+			'slate_pale' => '#94a3b8',
+			'band_text'  => '#cbd5e1',
+			'bg'         => '#f8fafc',
+			'track'      => '#f1f5f9',
+			'border'     => '#e2e8f0',
+			'chip_bg'    => '#e8efff',
+			'white'      => '#ffffff',
+		);
+	}
+
+	/**
+	 * Chart colour per check type. The eight types the
+	 * approved design names have fixed colours; any other
+	 * type takes the next colour from the same brand cycle,
+	 * in catalogue order. 'other' is slate.
+	 *
+	 * @param array $slugs Slugs present, catalogue order.
+	 * @return array slug => hex.
+	 */
+	private static function series_colors( $slugs ) {
+		$fixed = array(
+			'names'         => '#1d4ed8',
+			'images'        => '#f59e0b',
+			'labels'        => '#059669',
+			'autocomplete'  => '#132a63',
+			'headings'      => '#205fde',
+			'embeds'        => '#be123c',
+			'duplicate_ids' => '#64748b',
+			'media'         => '#b45309',
+		);
+		$cycle = array( '#1d4ed8', '#f59e0b', '#059669', '#132a63', '#205fde', '#be123c', '#64748b', '#b45309' );
+		$out   = array();
+		$ci    = 0;
+		foreach ( $slugs as $slug ) {
+			if ( 'other' === $slug ) {
+				$out[ $slug ] = '#64748b';
+			} elseif ( isset( $fixed[ $slug ] ) ) {
+				$out[ $slug ] = $fixed[ $slug ];
+			} else {
+				$out[ $slug ] = $cycle[ $ci % count( $cycle ) ];
+				$ci++;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Counts re-ordered by size (largest first), ties in
+	 * catalogue order: the order the charts and notes use.
+	 *
+	 * @param array $counts  slug => count.
+	 * @param array $catalogue slug => label.
+	 * @return array List of array( slug, count ).
+	 */
+	private static function ranked_counts( $counts, $catalogue ) {
+		$order = array_flip( array_keys( $catalogue ) );
+		$rows  = array();
+		foreach ( $counts as $slug => $n ) {
+			$rows[] = array(
+				'slug'  => $slug,
+				'count' => (int) $n,
+				'ord'   => isset( $order[ $slug ] ) ? $order[ $slug ] : 99,
+			);
+		}
+		usort(
+			$rows,
+			function ( $a, $b ) {
+				if ( $a['count'] !== $b['count'] ) {
+					return $b['count'] - $a['count'];
+				}
+				return $a['ord'] - $b['ord'];
+			}
+		);
+		return $rows;
+	}
+
 	/**
 	 * Build the report PDF.
 	 *
+	 * @param string $variant 'full' (summary + detailed
+	 *                        findings) or 'summary' (the
+	 *                        summary pages only).
 	 * @return string PDF binary, or '' when no completed audit
 	 *                exists to build from.
 	 */
-	public static function build() {
+	public static function build( $variant = 'full' ) {
 		$audit = self::latest_audit();
 		if ( null === $audit ) {
 			return '';
@@ -442,88 +554,586 @@ class EqualFix_Report {
 		if ( empty( $avail['available'] ) ) {
 			return '';
 		}
-		$findings = $audit['findings'];
-		$grouped  = self::group_findings( $findings );
-		$counts   = self::type_counts( $audit, $grouped );
-		$catalogue = EqualFix_Audit::check_catalogue();
-		$names     = self::type_names();
-		$notes     = self::type_notes();
+		$summary_only = ( 'summary' === $variant );
+		$findings     = $audit['findings'];
+		$grouped      = self::group_findings( $findings );
+		$counts       = self::type_counts( $audit, $grouped );
+		$catalogue    = EqualFix_Audit::check_catalogue();
+		$ranked       = self::ranked_counts( $counts, $catalogue );
+		$colors       = self::series_colors( array_keys( $counts ) );
+		$total        = (int) $audit['total'];
+		// Checks passed: catalogue checks with no findings.
+		$hit = 0;
+		foreach ( $counts as $slug => $n ) {
+			if ( isset( $catalogue[ $slug ] ) && $n > 0 ) {
+				$hit++;
+			}
+		}
+		$passed = count( $catalogue ) - $hit;
+
+		$check_ts = '' !== $audit['time'] ? strtotime( $audit['time'] ) : false;
+		$date     = false !== $check_ts ? date_i18n( get_option( 'date_format' ), $check_ts ) : $audit['time'];
+		$site     = trim( (string) get_bloginfo( 'name' ) );
+		$home     = home_url( '/' );
 
 		$pdf = new EqualFix_PDF();
+		$pdf->add_page();
 
-		// Header: branding, site, check date, document title.
-		$pdf->heading( 'EqualFix', 1 );
-		$pdf->heading( __( 'Accessibility check', 'equalfix' ), 2 );
-		$site_name = (string) get_bloginfo( 'name' );
-		if ( '' !== trim( $site_name ) ) {
-			$pdf->kv( __( 'Site', 'equalfix' ), $site_name );
-		}
-		$pdf->kv( __( 'Web address', 'equalfix' ), home_url( '/' ) );
-		$check_ts = '' !== $audit['time'] ? strtotime( $audit['time'] ) : false;
-		$pdf->kv( __( 'Date of check', 'equalfix' ), false !== $check_ts ? date_i18n( get_option( 'date_format' ), $check_ts ) : $audit['time'] );
-		$pdf->hr();
+		self::layout_band( $pdf, $site, $date );
+		self::layout_title( $pdf, $site, $home );
+		self::layout_stats( $pdf, $total, (int) $audit['pages_scanned'], count( $counts ), $passed, count( $catalogue ) );
 
-		// Overview: pages checked, true total, counts by type.
-		$pdf->heading( __( 'Overview', 'equalfix' ), 2 );
-		$pdf->kv( __( 'Pages checked', 'equalfix' ), (string) $audit['pages_scanned'] );
-		$pdf->kv( __( 'Issues found', 'equalfix' ), (string) $audit['total'] );
-		if ( empty( $findings ) ) {
-			$pdf->para( __( 'The check found no issues in the areas it covers.', 'equalfix' ) );
+		if ( $total > 0 && ! empty( $ranked ) ) {
+			self::layout_charts( $pdf, $ranked, $total, $catalogue, $colors );
+			self::layout_notes( $pdf, $ranked, $colors );
+			self::layout_table( $pdf, $ranked, $total, $catalogue, $colors );
 		} else {
-			$pdf->para( __( 'Issues by type:', 'equalfix' ) );
-			foreach ( $counts as $slug => $n ) {
-				$label = isset( $catalogue[ $slug ] ) ? $catalogue[ $slug ] : __( 'Other issues', 'equalfix' );
-				$pdf->bullet( $label . ': ' . $n );
-			}
+			$p = self::palette();
+			$pdf->draw_text( __( 'The check found no issues in the areas it covers.', 'equalfix' ), EqualFix_PDF::MARGIN, $pdf->cursor() - 4, 10.5, 'F1', $p['slate'] );
+			$pdf->set_cursor( $pdf->cursor() - 30 );
 		}
-		$pdf->spacer( 4 );
+		self::layout_about( $pdf );
 
-		// What each type can mean: one gentle note per type
-		// that has findings.
-		if ( ! empty( $findings ) ) {
-			$pdf->heading( __( 'What these issues can mean', 'equalfix' ), 2 );
-			foreach ( $counts as $slug => $n ) {
-				if ( isset( $notes[ $slug ] ) && isset( $names[ $slug ] ) ) {
-					$pdf->kv( $names[ $slug ], $notes[ $slug ] );
+		if ( ! $summary_only && ! empty( $findings ) ) {
+			self::layout_details( $pdf, $grouped, $audit, $catalogue, $colors );
+		}
+
+		self::stamp_footers( $pdf );
+		return $pdf->render();
+	}
+
+	/**
+	 * Page 1 header band: navy block with the real EqualFix
+	 * logo, the wordmark, and the site / date block. The
+	 * logo and wordmark area links to equalfix.com.
+	 *
+	 * @param EqualFix_PDF $pdf  Writer.
+	 * @param string       $site Site name.
+	 * @param string       $date Check date, formatted.
+	 */
+	private static function layout_band( $pdf, $site, $date ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$top  = $pdf->cursor();
+		$h    = 66;
+		$bot  = $top - $h;
+		$pdf->draw_rect( $left, $bot, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN, $h, $p['navy'], null, 10 );
+
+		// The real logo, pre-composited onto the band navy
+		// (assets/e-logo-band.jpg) so it embeds as a plain
+		// JPEG with no alpha handling. The resized RGBA
+		// original ships alongside it as assets/e-logo.png.
+		$logo = dirname( __DIR__ ) . '/assets/e-logo-band.jpg';
+		if ( is_readable( $logo ) ) {
+			$size = @getimagesize( $logo ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			if ( is_array( $size ) && $size[0] > 0 && $size[1] > 0 ) {
+				$bytes = file_get_contents( $logo ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+				if ( false !== $bytes && '' !== $bytes ) {
+					$idx    = $pdf->add_image_jpeg( $bytes, $size[0], $size[1] );
+					$logo_h = 40;
+					$logo_w = $logo_h * $size[0] / $size[1];
+					$pdf->draw_image( $idx, $left + 14, $bot + ( $h - $logo_h ) / 2, $logo_w, $logo_h );
 				}
 			}
-			$pdf->spacer( 4 );
+		}
+		$wx = $left + 62;
+		$pdf->draw_text( 'EqualFix', $wx, $bot + 40, 17, 'F2', $p['white'] );
+		$pdf->draw_text( __( 'ACCESSIBILITY AUDIT', 'equalfix' ), $wx, $bot + 24, 7.5, 'F2', $p['amber_lt'] );
 
-			// Detailed findings, grouped by type then page.
-			$pdf->heading( __( 'Detailed findings', 'equalfix' ), 2 );
-			if ( $audit['total'] > count( $findings ) ) {
-				$pdf->para(
-					sprintf(
-						/* translators: %d: number of findings itemised in the report */
-						__( 'This section shows the first %d issues in detail. The overview above gives the full count from the check.', 'equalfix' ),
-						count( $findings )
-					)
+		$rx = EqualFix_PDF::PAGE_W - EqualFix_PDF::MARGIN - 14;
+		$pdf->draw_text( __( 'Client report', 'equalfix' ), $rx, $bot + 46, 10.5, 'F2', $p['white'], 'right' );
+		if ( '' !== $site ) {
+			$ss = $pdf->fit_size( $site, 8.5, 190 );
+			$pdf->draw_text( $site, $rx, $bot + 32, $ss, 'F1', $p['band_text'], 'right' );
+		}
+		$pdf->draw_text( sprintf( /* translators: %s: date of the check */ __( 'Date of check: %s', 'equalfix' ), $date ), $rx, $bot + 19, 8.5, 'F1', $p['band_text'], 'right' );
+
+		// The logo and wordmark area is a link to the website.
+		$pdf->add_link( $left, $bot, $left + 280, $top, 'https://equalfix.com/' );
+		$pdf->set_cursor( $bot - 20 );
+	}
+
+	/**
+	 * Title and prepared-for line under the band.
+	 *
+	 * @param EqualFix_PDF $pdf  Writer.
+	 * @param string       $site Site name.
+	 * @param string       $home Home URL.
+	 */
+	private static function layout_title( $pdf, $site, $home ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$y    = $pdf->cursor();
+		$pdf->draw_text( __( 'Your website accessibility audit', 'equalfix' ), $left, $y, 21, 'F2', $p['navy'] );
+		$y -= 20;
+		$size = 9.5;
+		$parts = array(
+			array( __( 'Prepared for ', 'equalfix' ), 'F1', $p['slate_soft'] ),
+			array( '' !== $site ? $site : $home, 'F2', $p['slate'] ),
+			array( __( '    Web address: ', 'equalfix' ), 'F1', $p['slate_soft'] ),
+			array( $home, 'F2', $p['slate'] ),
+			array( __( '    Generated by the EqualFix plugin', 'equalfix' ), 'F1', $p['slate_soft'] ),
+		);
+		$whole = '';
+		foreach ( $parts as $part ) {
+			$whole .= $part[0];
+		}
+		$size = $pdf->fit_size( $whole, $size, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN );
+		$x    = $left;
+		foreach ( $parts as $part ) {
+			$x += $pdf->draw_text( $part[0], $x, $y, $size, $part[1], $part[2] );
+		}
+		$pdf->set_cursor( $y - 24 );
+	}
+
+	/**
+	 * The four stat cards.
+	 *
+	 * @param EqualFix_PDF $pdf    Writer.
+	 * @param int          $total  True issue total.
+	 * @param int          $pages  Pages checked.
+	 * @param int          $types  Types with findings.
+	 * @param int          $passed Catalogue checks with no findings.
+	 * @param int          $checks Catalogue check count.
+	 */
+	private static function layout_stats( $pdf, $total, $pages, $types, $passed, $checks ) {
+		$p     = self::palette();
+		$left  = EqualFix_PDF::MARGIN;
+		$top   = $pdf->cursor();
+		$h     = 64;
+		$bot   = $top - $h;
+		$w     = 120;
+		$gap   = 8;
+		$cards = array(
+			array( (string) $total, __( 'Total issues found', 'equalfix' ), true, $p['amber_lt'] ),
+			array( (string) $pages, __( 'Pages checked', 'equalfix' ), false, $p['navy'] ),
+			array( (string) $types, __( 'Types of issue', 'equalfix' ), false, $p['navy'] ),
+			array( sprintf( /* translators: %1$d: checks passed, %2$d: checks in total */ __( '%1$d of %2$d', 'equalfix' ), $passed, $checks ), __( 'Checks passed', 'equalfix' ), false, $p['emerald'] ),
+		);
+		foreach ( $cards as $i => $card ) {
+			$x = $left + $i * ( $w + $gap );
+			if ( $card[2] ) {
+				$pdf->draw_rect( $x, $bot, $w, $h, $p['navy'], null, 8 );
+			} else {
+				$pdf->draw_rect( $x, $bot, $w, $h, $p['bg'], $p['border'], 8 );
+			}
+			$ns = $pdf->fit_size( $card[0], 23, $w - 16 );
+			$pdf->draw_text( $card[0], $x + 10, $bot + 38, $ns, 'F2', $card[3] );
+			$lines = $pdf->wrap_text( strtoupper( $card[1] ), 6.8, $w - 18 );
+			$ly    = $bot + 22;
+			foreach ( array_slice( $lines, 0, 2 ) as $line ) {
+				$pdf->draw_text( $line, $x + 10, $ly, 6.8, 'F2', $card[2] ? $p['band_text'] : $p['slate_soft'] );
+				$ly -= 9;
+			}
+		}
+		$pdf->set_cursor( $bot - 18 );
+	}
+
+	/**
+	 * The charts row: "Issues by type" bars and the "Share
+	 * of issues" donut, in matching cards.
+	 *
+	 * @param EqualFix_PDF $pdf       Writer.
+	 * @param array        $ranked    Ranked counts.
+	 * @param int          $total     True issue total.
+	 * @param array        $catalogue slug => label.
+	 * @param array        $colors    slug => hex.
+	 */
+	private static function layout_charts( $pdf, $ranked, $total, $catalogue, $colors ) {
+		$p     = self::palette();
+		$left  = EqualFix_PDF::MARGIN;
+		$max   = $ranked[0]['count'];
+		// Bar rows first: label wraps to at most two lines.
+		$rows  = array();
+		$rows_h = 0;
+		foreach ( $ranked as $row ) {
+			$label  = isset( $catalogue[ $row['slug'] ] ) ? $catalogue[ $row['slug'] ] : __( 'Other issues', 'equalfix' );
+			$lines  = array_slice( $pdf->wrap_text( $label, 7.8, 120 ), 0, 2 );
+			$row_h  = max( 16, count( $lines ) * 9.5 + 5 );
+			$rows[] = array( $row, $lines, $row_h );
+			$rows_h += $row_h;
+		}
+		$card_h = 16 + 15 + $rows_h + 10;
+		if ( $pdf->cursor() - $card_h < EqualFix_PDF::MARGIN + 30 ) {
+			$pdf->add_page();
+		}
+		$top = $pdf->cursor();
+		$bot = $top - $card_h;
+		// Bars card.
+		$pdf->draw_rect( $left, $bot, 296, $card_h, $p['white'], $p['border'], 8 );
+		$pdf->draw_text( __( 'ISSUES BY TYPE', 'equalfix' ), $left + 14, $top - 20, 8.5, 'F2', $p['navy'] );
+		$ry = $top - 34;
+		foreach ( $rows as $r ) {
+			list( $row, $lines, $row_h ) = $r;
+			$ly = $ry - 8;
+			foreach ( $lines as $line ) {
+				$pdf->draw_text( $line, $left + 132, $ly, 7.8, 'F1', $p['slate'], 'right' );
+				$ly -= 9.5;
+			}
+			$track_y = $ry - 12.5;
+			$pdf->draw_rect( $left + 138, $track_y, 112, 9, $p['track'], null, 4.5 );
+			$fw = max( 4, 112 * $row['count'] / $max );
+			$pdf->draw_rect( $left + 138, $track_y, $fw, 9, $colors[ $row['slug'] ], null, 4.5 );
+			$pdf->draw_text( (string) $row['count'], $left + 256, $ry - 5.5, 9.5, 'F2', $p['navy'] );
+			$ry -= $row_h;
+		}
+		// Donut card.
+		$dx = $left + 304;
+		$pdf->draw_rect( $dx, $bot, 200, $card_h, $p['white'], $p['border'], 8 );
+		$pdf->draw_text( __( 'SHARE OF ISSUES', 'equalfix' ), $dx + 14, $top - 20, 8.5, 'F2', $p['navy'] );
+		$cx = $dx + 56;
+		$cy = $bot + ( $card_h - 30 ) / 2 + 4;
+		$a  = 90.0;
+		foreach ( $ranked as $row ) {
+			$sweep = 360.0 * $row['count'] / $total;
+			if ( $sweep > 0.05 ) {
+				$pdf->draw_sector( $cx, $cy, 38, 23, $a, $a - $sweep, $colors[ $row['slug'] ] );
+			}
+			$a -= $sweep;
+		}
+		$pdf->draw_text( (string) $total, $cx, $cy + 1, 15, 'F2', $p['navy'], 'center' );
+		$pdf->draw_text( __( 'issues', 'equalfix' ), $cx, $cy - 11, 7.5, 'F1', $p['slate_soft'], 'center' );
+		// Legend: the four largest types, then the rest as one.
+		$legend = array_slice( $ranked, 0, 4 );
+		$rest   = 0;
+		foreach ( array_slice( $ranked, 4 ) as $row ) {
+			$rest += $row['count'];
+		}
+		$names = self::type_names();
+		// The approved design's legend uses the shortest
+		// names ("Names", not "Buttons and links").
+		$names['names'] = __( 'Names', 'equalfix' );
+		$ly    = $top - 46;
+		foreach ( $legend as $row ) {
+			$label = isset( $names[ $row['slug'] ] ) ? $names[ $row['slug'] ] : __( 'Other issues', 'equalfix' );
+			$ly    = self::legend_row( $pdf, $dx + 106, $ly, $colors[ $row['slug'] ], $label, $row['count'], $total );
+		}
+		if ( $rest > 0 ) {
+			self::legend_row( $pdf, $dx + 106, $ly, $p['slate_pale'], __( 'All other types', 'equalfix' ), $rest, $total );
+		}
+		$pdf->set_cursor( $bot - 18 );
+	}
+
+	/**
+	 * One donut legend row; returns the next row's top.
+	 *
+	 * @param EqualFix_PDF $pdf   Writer.
+	 * @param float        $x     Left edge.
+	 * @param float        $top   Row top.
+	 * @param string       $color Dot colour.
+	 * @param string       $label Short type name.
+	 * @param int          $count Issues of this type.
+	 * @param int          $total True issue total.
+	 * @return float
+	 */
+	private static function legend_row( $pdf, $x, $top, $color, $label, $count, $total ) {
+		$p     = self::palette();
+		$text  = sprintf( /* translators: %1$s: type name, %2$d: share percent */ __( '%1$s, %2$d%%', 'equalfix' ), $label, (int) round( 100 * $count / $total ) );
+		$lines = array_slice( $pdf->wrap_text( $text, 7.8, 76 ), 0, 2 );
+		$pdf->draw_rect( $x, $top - 7, 6, 6, $color, null, 1.5 );
+		$ly = $top - 6;
+		foreach ( $lines as $line ) {
+			$pdf->draw_text( $line, $x + 10, $ly, 7.8, 'F1', $p['slate'] );
+			$ly -= 9.5;
+		}
+		return $top - ( count( $lines ) * 9.5 + 4.5 );
+	}
+
+	/**
+	 * The gentle-note cards, two per row, flowing across
+	 * pages. When the section continues on a new page the
+	 * heading says so, as in the approved design.
+	 *
+	 * @param EqualFix_PDF $pdf    Writer.
+	 * @param array        $ranked Ranked counts.
+	 * @param array        $colors slug => hex.
+	 */
+	private static function layout_notes( $pdf, $ranked, $colors ) {
+		$p     = self::palette();
+		$names = self::type_names();
+		$notes = self::type_notes();
+		$items = array();
+		foreach ( $ranked as $row ) {
+			if ( isset( $notes[ $row['slug'] ] ) && isset( $names[ $row['slug'] ] ) ) {
+				$items[] = $row['slug'];
+			}
+		}
+		if ( empty( $items ) ) {
+			return;
+		}
+		$left = EqualFix_PDF::MARGIN;
+		$pdf->draw_text( __( 'What these issues can mean', 'equalfix' ), $left, $pdf->cursor(), 12.5, 'F2', $p['navy'] );
+		$pdf->draw_text( __( 'A short, plain note on each type of issue found in this check.', 'equalfix' ), $left, $pdf->cursor() - 14, 8.5, 'F1', $p['slate_soft'] );
+		$pdf->set_cursor( $pdf->cursor() - 28 );
+
+		$continued = false;
+		$i         = 0;
+		while ( $i < count( $items ) ) {
+			$pair = array_slice( $items, $i, 2 );
+			// Measure both cards in the row.
+			$cards = array();
+			$row_h = 0;
+			foreach ( $pair as $slug ) {
+				$lines   = $pdf->wrap_text( $notes[ $slug ], 8.6, 216 );
+				$h       = 12 + 13 + count( $lines ) * 11.5 + 9;
+				$cards[] = array( $slug, $lines, $h );
+				$row_h   = max( $row_h, $h );
+			}
+			if ( $pdf->need( $row_h + 10 ) ) {
+				if ( ! $continued ) {
+					$pdf->draw_text( __( 'What these issues can mean, continued', 'equalfix' ), $left, $pdf->cursor(), 12.5, 'F2', $p['navy'] );
+					$pdf->set_cursor( $pdf->cursor() - 26 );
+					$continued = true;
+					continue; // Re-measure the row on the new page.
+				}
+			}
+			$top = $pdf->cursor();
+			$bot = $top - $row_h;
+			foreach ( $cards as $j => $card ) {
+				list( $slug, $lines ) = $card;
+				$x = $left + $j * ( 246 + 12 );
+				$pdf->draw_rect( $x, $bot, 246, $row_h, $p['bg'], $p['border'], 6 );
+				$pdf->draw_rect( $x + 0.5, $bot + 3, 4, $row_h - 6, $colors[ $slug ], null, 2 );
+				$pdf->draw_text( $names[ $slug ], $x + 14, $top - 17, 9.5, 'F2', $p['navy'] );
+				$ly = $top - 31;
+				foreach ( $lines as $line ) {
+					$pdf->draw_text( $line, $x + 14, $ly, 8.6, 'F1', $p['slate_soft'] );
+					$ly -= 11.5;
+				}
+			}
+			$pdf->set_cursor( $bot - 10 );
+			$i += 2;
+		}
+		$pdf->set_cursor( $pdf->cursor() - 6 );
+	}
+
+	/**
+	 * "The full picture" summary table.
+	 *
+	 * @param EqualFix_PDF $pdf       Writer.
+	 * @param array        $ranked    Ranked counts.
+	 * @param int          $total     True issue total.
+	 * @param array        $catalogue slug => label.
+	 * @param array        $colors    slug => hex.
+	 */
+	private static function layout_table( $pdf, $ranked, $total, $catalogue, $colors ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$max  = $ranked[0]['count'];
+		$pdf->need( 60 );
+		$pdf->draw_text( __( 'The full picture', 'equalfix' ), $left, $pdf->cursor(), 12.5, 'F2', $p['navy'] );
+		$pdf->set_cursor( $pdf->cursor() - 16 );
+		$header = function () use ( $pdf, $p, $left ) {
+			$y = $pdf->cursor();
+			$pdf->draw_text( __( 'TYPE OF ISSUE', 'equalfix' ), $left + 4, $y - 8, 7.3, 'F2', $p['slate_soft'] );
+			$pdf->draw_text( __( 'ISSUES', 'equalfix' ), $left + 276, $y - 8, 7.3, 'F2', $p['slate_soft'] );
+			$pdf->draw_text( __( 'SHARE', 'equalfix' ), $left + 326, $y - 8, 7.3, 'F2', $p['slate_soft'] );
+			$pdf->draw_rect( $left, $y - 13, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN, 1.3, $p['navy'] );
+			$pdf->set_cursor( $y - 20 );
+		};
+		$header();
+		foreach ( $ranked as $row ) {
+			if ( $pdf->need( 17 ) ) {
+				$header();
+			}
+			$top   = $pdf->cursor();
+			$label = isset( $catalogue[ $row['slug'] ] ) ? $catalogue[ $row['slug'] ] : __( 'Other issues', 'equalfix' );
+			$ls    = $pdf->fit_size( $label, 9.3, 262 );
+			$pdf->draw_text( $label, $left + 4, $top - 12, $ls, 'F1', $p['slate'] );
+			$pdf->draw_text( (string) $row['count'], $left + 276, $top - 12, 9.3, 'F2', $p['navy'] );
+			$pdf->draw_text( (int) round( 100 * $row['count'] / $total ) . '%', $left + 326, $top - 12, 9.3, 'F1', $p['slate'] );
+			$pdf->draw_rect( $left + 376, $top - 14.5, 110, 6.5, $p['track'], null, 3 );
+			$pdf->draw_rect( $left + 376, $top - 14.5, max( 3.5, 110 * $row['count'] / $max ), 6.5, $colors[ $row['slug'] ], null, 3 );
+			$pdf->draw_rect( $left, $top - 17, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN, 0.6, $p['border'] );
+			$pdf->set_cursor( $top - 17 );
+		}
+		$pdf->set_cursor( $pdf->cursor() - 16 );
+	}
+
+	/**
+	 * The navy "About this report" box: what EqualFix does,
+	 * the honest scope note, the font note, and a closing
+	 * line linking to the website.
+	 *
+	 * @param EqualFix_PDF $pdf Writer.
+	 */
+	private static function layout_about( $pdf ) {
+		$p     = self::palette();
+		$left  = EqualFix_PDF::MARGIN;
+		$w     = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
+		$paras = array(
+			__( 'EqualFix finds accessibility issues on WordPress sites and fixes many of them automatically in the pages as they load, with the rest listed for a person to review.', 'equalfix' ),
+			self::scope_note(),
+			self::font_note(),
+		);
+		$wrapped = array();
+		$lines_n = 0;
+		foreach ( $paras as $para ) {
+			$lines     = $pdf->wrap_text( $para, 8.8, $w - 32 );
+			$wrapped[] = $lines;
+			$lines_n  += count( $lines );
+		}
+		$box_h = 18 + 15 + $lines_n * 12.5 + ( count( $paras ) - 1 ) * 5 + 20 + 14;
+		$pdf->need( $box_h );
+		$top = $pdf->cursor();
+		$bot = $top - $box_h;
+		$pdf->draw_rect( $left, $bot, $w, $box_h, $p['navy'], null, 9 );
+		$pdf->draw_text( __( 'ABOUT THIS REPORT', 'equalfix' ), $left + 16, $top - 21, 8.5, 'F2', $p['amber_lt'] );
+		$y = $top - 38;
+		foreach ( $wrapped as $lines ) {
+			foreach ( $lines as $line ) {
+				$pdf->draw_text( $line, $left + 16, $y, 8.8, 'F1', $p['band_text'] );
+				$y -= 12.5;
+			}
+			$y -= 5;
+		}
+		$y += 1;
+		$pre  = __( 'Learn more at ', 'equalfix' );
+		$url  = 'equalfix.com';
+		$x    = $left + 16;
+		$x   += $pdf->draw_text( $pre, $x, $y, 8.8, 'F1', $p['band_text'] );
+		$uw   = $pdf->draw_text( $url, $x, $y, 8.8, 'F2', $p['amber_lt'] );
+		$pdf->add_link( $x - 1, $y - 2.5, $x + $uw + 1, $y + 9.5, 'https://equalfix.com/' );
+		$pdf->set_cursor( $bot - 18 );
+	}
+
+	/**
+	 * The detailed findings pages (full variant only):
+	 * grouped by type, then by page, with the 1.17.0
+	 * content rules: plain titles and explanations and a
+	 * page label, never codes, severity values or snippets.
+	 *
+	 * @param EqualFix_PDF $pdf       Writer.
+	 * @param array        $grouped   group_findings() output.
+	 * @param array        $audit     Normalised audit.
+	 * @param array        $catalogue slug => label.
+	 * @param array        $colors    slug => hex.
+	 */
+	private static function layout_details( $pdf, $grouped, $audit, $catalogue, $colors ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$w    = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
+		$pdf->add_page();
+		$pdf->draw_text( __( 'Detailed findings', 'equalfix' ), $left, $pdf->cursor(), 15, 'F2', $p['navy'] );
+		$pdf->draw_text( __( 'Every issue found in this check, grouped by type and then by page.', 'equalfix' ), $left, $pdf->cursor() - 16, 8.8, 'F1', $p['slate_soft'] );
+		$pdf->set_cursor( $pdf->cursor() - 34 );
+		if ( $audit['total'] > count( $audit['findings'] ) ) {
+			$note = sprintf(
+				/* translators: %d: number of findings itemised in the report */
+				__( 'This section shows the first %d issues in detail. The overview above gives the full count from the check.', 'equalfix' ),
+				count( $audit['findings'] )
+			);
+			foreach ( $pdf->wrap_text( $note, 9, $w ) as $line ) {
+				$pdf->draw_text( $line, $left, $pdf->cursor(), 9, 'F1', $p['slate'] );
+				$pdf->set_cursor( $pdf->cursor() - 12.5 );
+			}
+			$pdf->set_cursor( $pdf->cursor() - 6 );
+		}
+
+		$draw_group_header = function ( $slug, $n ) use ( $pdf, $p, $left, $w, $catalogue, $colors ) {
+			$top = $pdf->cursor();
+			$pdf->draw_rect( $left, $top - 25, $w, 25, $p['bg'], $p['border'], 5 );
+			$pdf->draw_circle( $left + 13, $top - 12.5, 3.5, $colors[ $slug ] );
+			$label = isset( $catalogue[ $slug ] ) ? $catalogue[ $slug ] : __( 'Other issues', 'equalfix' );
+			$ls    = $pdf->fit_size( $label, 10.5, 380 );
+			$pdf->draw_text( $label, $left + 24, $top - 16.5, $ls, 'F2', $p['navy'] );
+			$chip_text = sprintf( /* translators: %d: number of issues */ _n( '%d issue', '%d issues', $n, 'equalfix' ), $n );
+			$chip_w    = $pdf->text_width( $chip_text, 8 ) + 16;
+			$pdf->draw_rect( $left + $w - $chip_w - 6, $top - 20.5, $chip_w, 15, $p['navy'], null, 7 );
+			$pdf->draw_text( $chip_text, $left + $w - $chip_w - 6 + $chip_w / 2, $top - 15.8, 8, 'F2', $p['amber_lt'], 'center' );
+			$pdf->set_cursor( $top - 31 );
+		};
+
+		foreach ( $grouped as $slug => $pages ) {
+			$n = 0;
+			foreach ( $pages as $items ) {
+				$n += count( $items );
+			}
+			// Flatten the group into a list of findings with
+			// their page labels, measuring each as we go.
+			$flat = array();
+			foreach ( $pages as $url => $items ) {
+				$page_label = class_exists( 'EqualFix_Settings' ) ? EqualFix_Settings::page_title_label( $url ) : $url;
+				foreach ( $items as $f ) {
+					$chip_w      = min( 210, $pdf->text_width( $page_label, 7.8 ) + 13 );
+					$title_lines = $pdf->wrap_text( self::plain( isset( $f['title'] ) ? $f['title'] : '' ), 9.8, $w - $chip_w - 22 );
+					$expl_lines  = ! empty( $f['explanation'] ) ? $pdf->wrap_text( self::plain( $f['explanation'] ), 8.6, $w - 22 ) : array();
+					// Height model matched to the draw step
+					// below: title baselines step 12.5 from
+					// top-11, the first explanation baseline
+					// sits 12 below the last title baseline,
+					// explanation lines step 11.3, and the
+					// block ends 8 below the last baseline.
+					$h           = count( $title_lines ) * 12.5 + ( empty( $expl_lines ) ? 8 : count( $expl_lines ) * 11.3 + 8 );
+					$flat[]      = array( $page_label, $chip_w, $title_lines, $expl_lines, $h );
+				}
+			}
+			if ( empty( $flat ) ) {
+				continue;
+			}
+			// Keep the group header with its first finding.
+			$pdf->need( 31 + $flat[0][4] );
+			$draw_group_header( $slug, $n );
+			foreach ( $flat as $fi => $f ) {
+				list( $page_label, $chip_w, $title_lines, $expl_lines, $h ) = $f;
+				if ( $fi > 0 && $pdf->need( $h ) ) {
+					$draw_group_header( $slug, $n );
+				}
+				$top = $pdf->cursor();
+				$ty  = $top - 11;
+				foreach ( $title_lines as $line ) {
+					$pdf->draw_text( $line, $left + 4, $ty, 9.8, 'F2', $p['slate'] );
+					$ty -= 12.5;
+				}
+				$pdf->draw_rect( $left + $w - $chip_w - 2, $top - 16, $chip_w, 13.5, $p['chip_bg'], null, 4 );
+				$cs = $pdf->fit_size( $page_label, 7.8, $chip_w - 8 );
+				$pdf->draw_text( $page_label, $left + $w - $chip_w - 2 + $chip_w / 2, $top - 11.8, $cs, 'F2', $p['blue'], 'center' );
+				$ey = $top - count( $title_lines ) * 12.5 - 10.5;
+				foreach ( $expl_lines as $line ) {
+					$pdf->draw_text( $line, $left + 4, $ey, 8.6, 'F1', $p['slate_soft'] );
+					$ey -= 11.3;
+				}
+				$pdf->draw_rect( $left, $top - $h + 2.5, $w, 0.6, $p['border'] );
+				$pdf->set_cursor( $top - $h );
+			}
+			$pdf->set_cursor( $pdf->cursor() - 8 );
+		}
+	}
+
+	/**
+	 * The footer stamped on every page once the page count
+	 * is known: the brand line with a linked equalfix.com,
+	 * and "Page X of Y".
+	 *
+	 * @param EqualFix_PDF $pdf Writer.
+	 */
+	private static function stamp_footers( $pdf ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$pdf->stamp_every_page(
+			function ( $pdf, $i, $total ) use ( $p, $left ) {
+				$right = EqualFix_PDF::PAGE_W - EqualFix_PDF::MARGIN;
+				$pdf->draw_rect( $left, 50, $right - $left, 0.7, $p['border'] );
+				$y = 39;
+				$x = $left;
+				$x += $pdf->draw_text( 'EqualFix', $x, $y, 7.8, 'F2', $p['slate'] );
+				$pdf->draw_circle( $x + 4, $y + 2.2, 1.1, $p['slate_pale'] );
+				$x += 8;
+				$x += $pdf->draw_text( __( 'Accessibility audit report', 'equalfix' ), $x, $y, 7.8, 'F1', $p['slate_soft'] );
+				$pdf->draw_circle( $x + 4, $y + 2.2, 1.1, $p['slate_pale'] );
+				$x   += 8;
+				$uw   = $pdf->draw_text( 'equalfix.com', $x, $y, 7.8, 'F1', $p['blue'] );
+				$pdf->add_link( $x - 1, $y - 2.5, $x + $uw + 1, $y + 9, 'https://equalfix.com/' );
+				$pdf->draw_text(
+					sprintf( /* translators: %1$d: this page, %2$d: pages in total */ __( 'Page %1$d of %2$d', 'equalfix' ), $i + 1, $total ),
+					$right,
+					$y,
+					7.8,
+					'F1',
+					$p['slate_soft'],
+					'right'
 				);
 			}
-			foreach ( $grouped as $slug => $pages ) {
-				$label = isset( $catalogue[ $slug ] ) ? $catalogue[ $slug ] : __( 'Other issues', 'equalfix' );
-				$pdf->heading( $label, 2 );
-				foreach ( $pages as $url => $items ) {
-					$page_label = class_exists( 'EqualFix_Settings' ) ? EqualFix_Settings::page_title_label( $url ) : $url;
-					$pdf->para( sprintf( /* translators: %s: page name or address */ __( 'Page: %s', 'equalfix' ), $page_label ) );
-					foreach ( $items as $f ) {
-						$pdf->bullet( self::plain( isset( $f['title'] ) ? $f['title'] : '' ) );
-						if ( ! empty( $f['explanation'] ) ) {
-							$pdf->para( self::plain( $f['explanation'] ) );
-						}
-					}
-				}
-				$pdf->spacer( 4 );
-			}
-		}
-
-		// Footer: what EqualFix does, then the scope note and
-		// the font note in small print.
-		$pdf->hr();
-		$pdf->para( __( 'EqualFix finds accessibility issues on WordPress sites and fixes many of them automatically in the pages as they load, with the rest listed for a person to review.', 'equalfix' ) );
-		$pdf->para( self::scope_note(), 8 );
-		$pdf->para( self::font_note(), 8 );
-
-		return $pdf->render();
+		);
 	}
 }

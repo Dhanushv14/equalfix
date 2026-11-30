@@ -4,7 +4,7 @@ Tags: accessibility, a11y, alt text, aria, wcag
 Requires at least: 6.0
 Tested up to: 7.1.4
 Requires PHP: 7.4
-Stable tag: 1.17.0
+Stable tag: 1.18.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -153,6 +153,11 @@ The only exceptions are the owner-initiated calls described under External Servi
 6. History. Every scan on record, with the issues trend over time. Pro adds scheduled monitoring and the dated PDF remediation report from this tab.
 
 == Changelog ==
+
+= 1.18.0 =
+* The client report has a new designed layout: a branded summary with stat cards, an issues-by-type chart and a share-of-issues chart, the EqualFix logo, and links to equalfix.com.
+* The download button is now Download audit, with a choice of a summary-only report or the full report with detailed findings.
+* Free sites still get 5 reports per month. Pro includes unlimited reports.
 
 = 1.17.0 =
 * New: download a client report (PDF) from the free plugin, built from your latest completed check. It opens with an overview and issue counts by type, gives a short plain-language note on what each type of issue can mean for visitors, then lists the detailed findings.
