@@ -20,6 +20,27 @@
  * 1.18.0 summary/full variant split). Each download counts
  * once against the free cap.
  *
+ * Since 1.20.0 the full report also carries a "Fixed with
+ * EqualFix" section when the settings layer's coverage model
+ * (the same partition the dashboard's Fixed tab shows) marks
+ * findings in the latest check as fixed: a finding counts as
+ * fixed only when an EqualFix fix that is switched on covers
+ * it (a free fix type, an owner-written or owner-approved
+ * rule, or Pro coverage). The audit measures each page BEFORE
+ * fixes are applied (the fixer stands down for the audit's
+ * own requests), so a fixed finding still appears in the
+ * check's results; the section lists it once, in emerald,
+ * and the detailed findings then cover only what still
+ * needs attention, so fixed + remaining always adds back up
+ * to the check's stored findings. Nothing is claimed from a
+ * run-to-run disappearance: the previous run's findings are
+ * not retained, and an issue that vanished because a page
+ * was edited by hand is not EqualFix's work and is never
+ * counted here. The download block is adaptive (see the
+ * settings layer): when the full report runs past four
+ * pages, a summary variant (the summary pages alone) is
+ * offered alongside it.
+ *
  * Plain language is a hard rule here, not a style choice: the
  * report carries NO WCAG codes, NO severity labels, NO HTML
  * snippets and NO internal identifiers. One finding explanation
@@ -191,6 +212,59 @@ class EqualFix_Report {
 			'total'         => isset( $audit['total'] ) ? (int) $audit['total'] : count( $audit['findings'] ),
 			'pages_scanned' => isset( $audit['pages_scanned'] ) ? (int) $audit['pages_scanned'] : 0,
 			'checks'        => isset( $audit['checks'] ) && is_array( $audit['checks'] ) ? $audit['checks'] : array(),
+		);
+	}
+
+	/**
+	 * Split the latest check's stored findings into the ones
+	 * EqualFix is fixing and the ones that still need
+	 * attention, using the settings layer's coverage model:
+	 * the SAME partition the dashboard quotes (its public
+	 * coverage_counts() seam), never a recount of this
+	 * report's own. A finding is in the fixed set only when
+	 * the model marks its fingerprint fixed, which requires
+	 * an EqualFix fix that is switched on to cover it right
+	 * now: a free fix type with the master switch on, an
+	 * owner-written or owner-approved rule the free fixer
+	 * applies at render, or Pro coverage. Dismissed findings
+	 * are never fixed (the model's own rule). When the model
+	 * is unavailable, the fixed set is empty and the report
+	 * is exactly the 1.19.0 document.
+	 *
+	 * @param array $audit Normalised audit (latest_audit()).
+	 * @return array { fixed: findings, remaining: findings }
+	 */
+	private static function fixed_partition( $audit ) {
+		$out = array(
+			'fixed'     => array(),
+			'remaining' => $audit['findings'],
+		);
+		if ( empty( $audit['findings'] ) || ! class_exists( 'EqualFix_Settings' ) || ! method_exists( 'EqualFix_Settings', 'coverage_counts' ) || ! method_exists( 'EqualFix_Settings', 'finding_fingerprint' ) ) {
+			return $out;
+		}
+		$raw = get_option( 'equalfix_audit_results', null );
+		if ( ! is_array( $raw ) || ! isset( $raw['findings'] ) || ! is_array( $raw['findings'] ) ) {
+			return $out;
+		}
+		$model = EqualFix_Settings::coverage_counts( $raw );
+		if ( ! is_array( $model ) || empty( $model['fixed_fps'] ) || ! is_array( $model['fixed_fps'] ) ) {
+			return $out;
+		}
+		$fixed     = array();
+		$remaining = array();
+		foreach ( $audit['findings'] as $f ) {
+			if ( is_array( $f ) && isset( $model['fixed_fps'][ EqualFix_Settings::finding_fingerprint( $f ) ] ) ) {
+				$fixed[] = $f;
+			} else {
+				$remaining[] = $f;
+			}
+		}
+		if ( empty( $fixed ) ) {
+			return $out;
+		}
+		return array(
+			'fixed'     => $fixed,
+			'remaining' => $remaining,
 		);
 	}
 
@@ -541,21 +615,57 @@ class EqualFix_Report {
 
 	/**
 	 * Build the report PDF: one document, the summary pages
-	 * followed by the grouped detailed findings.
+	 * followed by the Fixed with EqualFix section (when the
+	 * coverage model marks findings fixed) and the grouped
+	 * detailed findings for what still needs attention. The
+	 * 'summary' variant stops after the summary pages: it is
+	 * offered only when the full report runs past four pages
+	 * (the settings layer decides from full_page_count()).
 	 *
+	 * @param string $variant 'full' (default) or 'summary'.
 	 * @return string PDF binary, or '' when no completed audit
 	 *                exists to build from.
 	 */
-	public static function build() {
+	public static function build( $variant = 'full' ) {
+		$pdf = self::build_pdf( $variant );
+		return null === $pdf ? '' : $pdf->render();
+	}
+
+	/**
+	 * The full report's total page count, from the builder's
+	 * own deterministic pagination (a real build, never an
+	 * estimate from finding counts). The settings layer uses
+	 * it to decide whether the download block shows one
+	 * button or two. 0 when no report can be built.
+	 *
+	 * @return int
+	 */
+	public static function full_page_count() {
+		$pdf = self::build_pdf( 'full' );
+		return null === $pdf ? 0 : $pdf->page_count();
+	}
+
+	/**
+	 * Build the report into a PDF writer (build() renders
+	 * it; full_page_count() counts its pages).
+	 *
+	 * @param string $variant 'full' or 'summary'.
+	 * @return EqualFix_PDF|null Null when no completed audit
+	 *                           exists to build from.
+	 */
+	private static function build_pdf( $variant = 'full' ) {
 		$audit = self::latest_audit();
 		if ( null === $audit ) {
-			return '';
+			return null;
 		}
 		$avail = self::availability();
 		if ( empty( $avail['available'] ) ) {
-			return '';
+			return null;
 		}
 		$findings     = $audit['findings'];
+		$partition    = self::fixed_partition( $audit );
+		$fixed        = $partition['fixed'];
+		$remaining    = $partition['remaining'];
 		$grouped      = self::group_findings( $findings );
 		$counts       = self::type_counts( $audit, $grouped );
 		$catalogue    = EqualFix_Audit::check_catalogue();
@@ -582,6 +692,9 @@ class EqualFix_Report {
 		self::layout_band( $pdf, $site, $date );
 		self::layout_title( $pdf, $site, $home );
 		self::layout_stats( $pdf, $total, (int) $audit['pages_scanned'], count( $counts ), $passed, count( $catalogue ) );
+		if ( ! empty( $fixed ) ) {
+			self::layout_progress( $pdf, count( $fixed ), count( $findings ), $total, count( $remaining ) );
+		}
 
 		if ( $total > 0 && ! empty( $ranked ) ) {
 			self::layout_charts( $pdf, $ranked, $total, $catalogue, $colors );
@@ -594,12 +707,61 @@ class EqualFix_Report {
 		}
 		self::layout_about( $pdf );
 
-		if ( ! empty( $findings ) ) {
-			self::layout_details( $pdf, $grouped, $audit, $catalogue, $colors );
+		if ( 'summary' !== $variant ) {
+			if ( ! empty( $fixed ) ) {
+				self::layout_details( $pdf, self::group_findings( $fixed ), $audit, $catalogue, $colors, 'fixed' );
+			}
+			if ( ! empty( $remaining ) ) {
+				self::layout_details( $pdf, self::group_findings( $remaining ), $audit, $catalogue, $colors, 'open' );
+			}
 		}
 
 		self::stamp_footers( $pdf );
-		return $pdf->render();
+		return $pdf;
+	}
+
+	/**
+	 * The page-1 progress line under the stat cards, drawn
+	 * only when the coverage model marks findings fixed:
+	 * how many of the check's issues EqualFix is fixing and
+	 * how many still need attention. The two counts are the
+	 * fixed partition of the stored findings, so they always
+	 * add back up to the stored findings the report lists;
+	 * when the check found more issues than are stored (the
+	 * 300-finding storage cap), the line speaks of the
+	 * issues listed in the report instead.
+	 *
+	 * @param EqualFix_PDF $pdf        Writer.
+	 * @param int          $fixed_n    Findings EqualFix is fixing.
+	 * @param int          $stored_n   Stored findings in total.
+	 * @param int          $total      True issue total of the check.
+	 * @param int          $remaining_n Findings still needing attention.
+	 */
+	private static function layout_progress( $pdf, $fixed_n, $stored_n, $total, $remaining_n ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$y    = $pdf->cursor();
+		if ( $total === $stored_n ) {
+			$text = sprintf(
+				/* translators: %1$d: issues EqualFix is fixing, %2$d: issues found in the check, %3$d: issues still to fix */
+				__( 'EqualFix is fixing %1$d of the %2$d issues found in this check. %3$d still to fix.', 'equalfix' ),
+				$fixed_n,
+				$stored_n,
+				$remaining_n
+			);
+		} else {
+			$text = sprintf(
+				/* translators: %1$d: issues EqualFix is fixing, %2$d: issues listed in the report, %3$d: issues still to fix */
+				__( 'EqualFix is fixing %1$d of the %2$d issues listed in this report. %3$d of them still to fix.', 'equalfix' ),
+				$fixed_n,
+				$stored_n,
+				$remaining_n
+			);
+		}
+		$pdf->draw_circle( $left + 3, $y + 2.5, 3, $p['emerald'] );
+		$size = $pdf->fit_size( $text, 9.5, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN - 12 );
+		$pdf->draw_text( $text, $left + 11, $y, $size, 'F2', $p['slate'] );
+		$pdf->set_cursor( $y - 16 );
 	}
 
 	/**
@@ -1013,21 +1175,41 @@ class EqualFix_Report {
 	 * entry, entry counts sum to the group total, and group
 	 * totals sum to the stored findings count.
 	 *
+	 * The same grouped layout serves the Fixed with
+	 * EqualFix section (1.20.0, $mode 'fixed'): the findings
+	 * the coverage model marks fixed, in emerald accents,
+	 * with its own heading and intro. In that mode the
+	 * storage-cap note does not apply (it belongs to the
+	 * detailed findings, which list what the check stored).
+	 *
 	 * @param EqualFix_PDF $pdf       Writer.
 	 * @param array        $grouped   group_findings() output.
 	 * @param array        $audit     Normalised audit.
 	 * @param array        $catalogue slug => label.
 	 * @param array        $colors    slug => hex.
+	 * @param string       $mode      'open' (default) or 'fixed'.
 	 */
-	private static function layout_details( $pdf, $grouped, $audit, $catalogue, $colors ) {
-		$p    = self::palette();
-		$left = EqualFix_PDF::MARGIN;
-		$w    = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
+	private static function layout_details( $pdf, $grouped, $audit, $catalogue, $colors, $mode = 'open' ) {
+		$p      = self::palette();
+		$left   = EqualFix_PDF::MARGIN;
+		$w      = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
+		$is_fix = 'fixed' === $mode;
 		$pdf->add_page();
-		$pdf->draw_text( __( 'Detailed findings', 'equalfix' ), $left, $pdf->cursor(), 15, 'F2', $p['navy'] );
-		$pdf->draw_text( __( 'Each issue is explained once. The count shows how many times it was found, and the tags show which pages it appears on.', 'equalfix' ), $left, $pdf->cursor() - 16, 8.8, 'F1', $p['slate_soft'] );
-		$pdf->set_cursor( $pdf->cursor() - 34 );
-		if ( $audit['total'] > count( $audit['findings'] ) ) {
+		if ( $is_fix ) {
+			$pdf->draw_text( __( 'Fixed with EqualFix', 'equalfix' ), $left, $pdf->cursor(), 15, 'F2', $p['emerald'] );
+			$intro = __( 'These issues were found in the latest check, and EqualFix now fixes them in the pages as they load, so your visitors already get the fixed version. Each issue is explained once, with the pages it appears on.', 'equalfix' );
+			$iy    = $pdf->cursor() - 16;
+			foreach ( $pdf->wrap_text( $intro, 8.8, $w ) as $line ) {
+				$pdf->draw_text( $line, $left, $iy, 8.8, 'F1', $p['slate_soft'] );
+				$iy -= 12;
+			}
+			$pdf->set_cursor( $iy - 10 );
+		} else {
+			$pdf->draw_text( __( 'Detailed findings', 'equalfix' ), $left, $pdf->cursor(), 15, 'F2', $p['navy'] );
+			$pdf->draw_text( __( 'Each issue is explained once. The count shows how many times it was found, and the tags show which pages it appears on.', 'equalfix' ), $left, $pdf->cursor() - 16, 8.8, 'F1', $p['slate_soft'] );
+			$pdf->set_cursor( $pdf->cursor() - 34 );
+		}
+		if ( ! $is_fix && $audit['total'] > count( $audit['findings'] ) ) {
 			$note = sprintf(
 				/* translators: %d: number of findings itemised in the report */
 				__( 'This section shows the first %d issues in detail. The overview above gives the full count from the check.', 'equalfix' ),
@@ -1040,17 +1222,17 @@ class EqualFix_Report {
 			$pdf->set_cursor( $pdf->cursor() - 6 );
 		}
 
-		$draw_group_header = function ( $slug, $n ) use ( $pdf, $p, $left, $w, $catalogue, $colors ) {
+		$draw_group_header = function ( $slug, $n ) use ( $pdf, $p, $left, $w, $catalogue, $colors, $is_fix ) {
 			$top = $pdf->cursor();
 			$pdf->draw_rect( $left, $top - 25, $w, 25, $p['bg'], $p['border'], 5 );
-			$pdf->draw_circle( $left + 13, $top - 12.5, 3.5, $colors[ $slug ] );
+			$pdf->draw_circle( $left + 13, $top - 12.5, 3.5, $is_fix ? $p['emerald'] : $colors[ $slug ] );
 			$label = isset( $catalogue[ $slug ] ) ? $catalogue[ $slug ] : __( 'Other issues', 'equalfix' );
 			$ls    = $pdf->fit_size( $label, 10.5, 380 );
 			$pdf->draw_text( $label, $left + 24, $top - 16.5, $ls, 'F2', $p['navy'] );
 			$chip_text = sprintf( /* translators: %d: number of issues */ _n( '%d issue', '%d issues', $n, 'equalfix' ), $n );
 			$chip_w    = $pdf->text_width( $chip_text, 8 ) + 16;
-			$pdf->draw_rect( $left + $w - $chip_w - 6, $top - 20.5, $chip_w, 15, $p['navy'], null, 7 );
-			$pdf->draw_text( $chip_text, $left + $w - $chip_w - 6 + $chip_w / 2, $top - 15.8, 8, 'F2', $p['amber_lt'], 'center' );
+			$pdf->draw_rect( $left + $w - $chip_w - 6, $top - 20.5, $chip_w, 15, $is_fix ? $p['emerald'] : $p['navy'], null, 7 );
+			$pdf->draw_text( $chip_text, $left + $w - $chip_w - 6 + $chip_w / 2, $top - 15.8, 8, 'F2', $is_fix ? $p['white'] : $p['amber_lt'], 'center' );
 			$pdf->set_cursor( $top - 31 );
 		};
 
@@ -1154,8 +1336,9 @@ class EqualFix_Report {
 					$ty -= 12.5;
 				}
 				// Count pill, top right: light amber fill,
-				// dark navy text, as in the approved sample.
-				$pdf->draw_rect( $left + $w - $pill_w - 2, $top - 15.5, $pill_w, 13.5, '#fef3c7', null, 4 );
+				// dark navy text, as in the approved sample;
+				// a light emerald fill in the Fixed section.
+				$pdf->draw_rect( $left + $w - $pill_w - 2, $top - 15.5, $pill_w, 13.5, $is_fix ? '#d1fae5' : '#fef3c7', null, 4 );
 				$pdf->draw_text( $pill_text, $left + $w - $pill_w - 2 + $pill_w / 2, $top - 11.3, 8.4, 'F2', $p['navy'], 'center' );
 				$last = $top - count( $title_lines ) * 12.5 + 1.5;
 				if ( ! empty( $expl_lines ) ) {

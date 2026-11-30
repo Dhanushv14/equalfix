@@ -2822,13 +2822,24 @@ class EqualFix_Settings {
 				$this->redirect_error( 'overview', __( 'You have used your 5 free reports for this month. The free count resets on the 1st of next month. Pro includes unlimited reports.', 'equalfix' ) );
 			}
 		}
-		// One report, one document (1.19.0): the summary
-		// pages plus the grouped detailed findings. The
-		// 1.18.0 equalfix_report_variant field is gone from
-		// the form; a request that still carries it (a stale
-		// cached page) is ignored harmlessly. Each download
-		// counts once against the free cap.
-		$pdf = EqualFix_Report::build();
+		// Adaptive length (1.20.0, owner ruling): one report
+		// with one button while the full report fits in four
+		// pages; past four pages the two download options
+		// return. The decision is made HERE, from the
+		// builder's own page count, so the handler and the
+		// form can never disagree: a summary request is
+		// honoured only in two-button mode, and a stray
+		// variant value on a short report is ignored
+		// harmlessly (the single full report is served).
+		// Each download of either variant counts once
+		// against the free cap.
+		$two_buttons = EqualFix_Report::full_page_count() > 4;
+		$variant     = 'full';
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- The equalfix_report nonce is verified above.
+		if ( $two_buttons && isset( $_POST['equalfix_report_variant'] ) && 'summary' === sanitize_key( wp_unslash( $_POST['equalfix_report_variant'] ) ) ) {
+			$variant = 'summary';
+		}
+		$pdf = EqualFix_Report::build( $variant );
 		if ( ! is_string( $pdf ) || '' === $pdf ) {
 			$this->redirect_error( 'overview', __( 'The report could not be built. Run a check and try again.', 'equalfix' ) );
 		}
@@ -2836,7 +2847,7 @@ class EqualFix_Settings {
 			// Counted only now, when the PDF is really served.
 			EqualFix_Report::record_download();
 		}
-		$filename = 'accessibility-check-' . gmdate( 'Y-m-d' ) . '.pdf';
+		$filename = ( 'summary' === $variant ? 'accessibility-check-summary-' : 'accessibility-check-' ) . gmdate( 'Y-m-d' ) . '.pdf';
 		// The streamed bytes must be exactly the built PDF:
 		// drain every buffer level before the headers go out
 		// (same guard as the Pro report download).
@@ -2903,19 +2914,29 @@ class EqualFix_Settings {
 	 * The report download form itself: a plain POST to the
 	 * admin-post handler. A file download cannot ride the
 	 * fragment/AJAX mechanism, so this form deliberately
-	 * stays a normal submit. One submit button (1.19.0):
-	 * the report is a single document again, the summary
-	 * pages plus the grouped detailed findings, and the
-	 * handler counts each download once against the free
-	 * cap.
+	 * stays a normal submit. Adaptive length (1.20.0, owner
+	 * ruling): while the full report fits in four pages the
+	 * form shows ONE button serving the single full report;
+	 * past four pages it shows TWO buttons, the summary
+	 * pages alone or the complete report. The page count
+	 * comes from the report builder's own pagination
+	 * (EqualFix_Report::full_page_count()), never from an
+	 * estimate, and the handler re-derives it the same way.
+	 * Each download counts once against the free cap.
 	 */
 	private function render_report_download_form() {
+		$two_buttons = class_exists( 'EqualFix_Report' ) && EqualFix_Report::full_page_count() > 4;
 		?>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="equalfix-report-form">
 			<input type="hidden" name="action" value="equalfix_report">
 			<?php wp_nonce_field( 'equalfix_report' ); ?>
 			<span class="equalfix-report-form-label"><strong><?php esc_html_e( 'Download audit:', 'equalfix' ); ?></strong></span>
-			<button type="submit" class="button"><?php esc_html_e( 'Download audit (PDF)', 'equalfix' ); ?></button>
+			<?php if ( $two_buttons ) : ?>
+				<button type="submit" name="equalfix_report_variant" value="summary" class="button"><?php esc_html_e( 'Summary only', 'equalfix' ); ?></button>
+				<button type="submit" name="equalfix_report_variant" value="full" class="button"><?php esc_html_e( 'Include detailed findings', 'equalfix' ); ?></button>
+			<?php else : ?>
+				<button type="submit" class="button"><?php esc_html_e( 'Download audit (PDF)', 'equalfix' ); ?></button>
+			<?php endif; ?>
 		</form>
 		<?php
 	}
