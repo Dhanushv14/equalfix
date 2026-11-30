@@ -2822,16 +2822,13 @@ class EqualFix_Settings {
 				$this->redirect_error( 'overview', __( 'You have used your 5 free reports for this month. The free count resets on the 1st of next month. Pro includes unlimited reports.', 'equalfix' ) );
 			}
 		}
-		// The two download choices from the report block:
-		// 'summary' (summary pages only) or 'full' (summary
-		// plus detailed findings). Anything else falls back
-		// to the full report, the 1.17.0 behaviour. Either
-		// variant counts once against the free cap.
-		$variant = isset( $_POST['equalfix_report_variant'] ) ? sanitize_key( wp_unslash( $_POST['equalfix_report_variant'] ) ) : 'full'; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified above by check_admin_referer().
-		if ( ! in_array( $variant, array( 'summary', 'full' ), true ) ) {
-			$variant = 'full';
-		}
-		$pdf = EqualFix_Report::build( $variant );
+		// One report, one document (1.19.0): the summary
+		// pages plus the grouped detailed findings. The
+		// 1.18.0 equalfix_report_variant field is gone from
+		// the form; a request that still carries it (a stale
+		// cached page) is ignored harmlessly. Each download
+		// counts once against the free cap.
+		$pdf = EqualFix_Report::build();
 		if ( ! is_string( $pdf ) || '' === $pdf ) {
 			$this->redirect_error( 'overview', __( 'The report could not be built. Run a check and try again.', 'equalfix' ) );
 		}
@@ -2839,7 +2836,7 @@ class EqualFix_Settings {
 			// Counted only now, when the PDF is really served.
 			EqualFix_Report::record_download();
 		}
-		$filename = ( 'summary' === $variant ? 'accessibility-check-summary-' : 'accessibility-check-' ) . gmdate( 'Y-m-d' ) . '.pdf';
+		$filename = 'accessibility-check-' . gmdate( 'Y-m-d' ) . '.pdf';
 		// The streamed bytes must be exactly the built PDF:
 		// drain every buffer level before the headers go out
 		// (same guard as the Pro report download).
@@ -2906,10 +2903,11 @@ class EqualFix_Settings {
 	 * The report download form itself: a plain POST to the
 	 * admin-post handler. A file download cannot ride the
 	 * fragment/AJAX mechanism, so this form deliberately
-	 * stays a normal submit. "Download audit" offers the
-	 * two variants as two submit buttons; each posts its
-	 * own equalfix_report_variant value, and the handler
-	 * counts either one once against the free cap.
+	 * stays a normal submit. One submit button (1.19.0):
+	 * the report is a single document again, the summary
+	 * pages plus the grouped detailed findings, and the
+	 * handler counts each download once against the free
+	 * cap.
 	 */
 	private function render_report_download_form() {
 		?>
@@ -2917,8 +2915,7 @@ class EqualFix_Settings {
 			<input type="hidden" name="action" value="equalfix_report">
 			<?php wp_nonce_field( 'equalfix_report' ); ?>
 			<span class="equalfix-report-form-label"><strong><?php esc_html_e( 'Download audit:', 'equalfix' ); ?></strong></span>
-			<button type="submit" name="equalfix_report_variant" value="summary" class="button"><?php esc_html_e( 'Summary only', 'equalfix' ); ?></button>
-			<button type="submit" name="equalfix_report_variant" value="full" class="button"><?php esc_html_e( 'Include detailed findings', 'equalfix' ); ?></button>
+			<button type="submit" class="button"><?php esc_html_e( 'Download audit (PDF)', 'equalfix' ); ?></button>
 		</form>
 		<?php
 	}

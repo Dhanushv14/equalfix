@@ -13,9 +13,12 @@
  * issues-by-type bar chart and a share-of-issues donut, the real
  * EqualFix logo in the header band, and clickable links to
  * equalfix.com in the band, in every page footer, and at the end
- * of the About box. The download offers two variants: 'summary'
- * (the summary pages only) and 'full' (summary plus the detailed
- * findings). Either variant counts once against the free cap.
+ * of the About box. The report is ONE document: the summary
+ * pages, then the detailed findings grouped so each unique
+ * issue is explained once, with a count of how many times it
+ * was found and the pages it appears on (1.19.0, replacing the
+ * 1.18.0 summary/full variant split). Each download counts
+ * once against the free cap.
  *
  * Plain language is a hard rule here, not a style choice: the
  * report carries NO WCAG codes, NO severity labels, NO HTML
@@ -537,15 +540,13 @@ class EqualFix_Report {
 	}
 
 	/**
-	 * Build the report PDF.
+	 * Build the report PDF: one document, the summary pages
+	 * followed by the grouped detailed findings.
 	 *
-	 * @param string $variant 'full' (summary + detailed
-	 *                        findings) or 'summary' (the
-	 *                        summary pages only).
 	 * @return string PDF binary, or '' when no completed audit
 	 *                exists to build from.
 	 */
-	public static function build( $variant = 'full' ) {
+	public static function build() {
 		$audit = self::latest_audit();
 		if ( null === $audit ) {
 			return '';
@@ -554,7 +555,6 @@ class EqualFix_Report {
 		if ( empty( $avail['available'] ) ) {
 			return '';
 		}
-		$summary_only = ( 'summary' === $variant );
 		$findings     = $audit['findings'];
 		$grouped      = self::group_findings( $findings );
 		$counts       = self::type_counts( $audit, $grouped );
@@ -594,7 +594,7 @@ class EqualFix_Report {
 		}
 		self::layout_about( $pdf );
 
-		if ( ! $summary_only && ! empty( $findings ) ) {
+		if ( ! empty( $findings ) ) {
 			self::layout_details( $pdf, $grouped, $audit, $catalogue, $colors );
 		}
 
@@ -998,10 +998,20 @@ class EqualFix_Report {
 	}
 
 	/**
-	 * The detailed findings pages (full variant only):
-	 * grouped by type, then by page, with the 1.17.0
-	 * content rules: plain titles and explanations and a
-	 * page label, never codes, severity values or snippets.
+	 * The detailed findings pages: grouped by type, and
+	 * within a type each unique issue (same title, same
+	 * explanation) is stated ONCE — title, a count pill, the
+	 * explanation, and a line of page tags with the count on
+	 * each page. The 1.18.0 layout listed one row per stored
+	 * finding, so an issue found many times repeated verbatim
+	 * (the owner counted one alt-text block 71 times in his
+	 * own report); the grouped layout was approved
+	 * 2026-11-30. Content rules unchanged from 1.17.0: plain
+	 * titles and explanations and human page labels, never
+	 * codes, severity values or snippets. Aggregation is
+	 * exact: every stored finding is counted in exactly one
+	 * entry, entry counts sum to the group total, and group
+	 * totals sum to the stored findings count.
 	 *
 	 * @param EqualFix_PDF $pdf       Writer.
 	 * @param array        $grouped   group_findings() output.
@@ -1015,7 +1025,7 @@ class EqualFix_Report {
 		$w    = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
 		$pdf->add_page();
 		$pdf->draw_text( __( 'Detailed findings', 'equalfix' ), $left, $pdf->cursor(), 15, 'F2', $p['navy'] );
-		$pdf->draw_text( __( 'Every issue found in this check, grouped by type and then by page.', 'equalfix' ), $left, $pdf->cursor() - 16, 8.8, 'F1', $p['slate_soft'] );
+		$pdf->draw_text( __( 'Each issue is explained once. The count shows how many times it was found, and the tags show which pages it appears on.', 'equalfix' ), $left, $pdf->cursor() - 16, 8.8, 'F1', $p['slate_soft'] );
 		$pdf->set_cursor( $pdf->cursor() - 34 );
 		if ( $audit['total'] > count( $audit['findings'] ) ) {
 			$note = sprintf(
@@ -1045,53 +1055,128 @@ class EqualFix_Report {
 		};
 
 		foreach ( $grouped as $slug => $pages ) {
-			$n = 0;
-			foreach ( $pages as $items ) {
-				$n += count( $items );
-			}
-			// Flatten the group into a list of findings with
-			// their page labels, measuring each as we go.
-			$flat = array();
+			// Aggregate the group's findings by (title,
+			// explanation), keeping first-appearance order,
+			// and count each entry's hits per page.
+			$entries = array();
+			$index   = array();
+			$n       = 0;
 			foreach ( $pages as $url => $items ) {
 				$page_label = class_exists( 'EqualFix_Settings' ) ? EqualFix_Settings::page_title_label( $url ) : $url;
 				foreach ( $items as $f ) {
-					$chip_w      = min( 210, $pdf->text_width( $page_label, 7.8 ) + 13 );
-					$title_lines = $pdf->wrap_text( self::plain( isset( $f['title'] ) ? $f['title'] : '' ), 9.8, $w - $chip_w - 22 );
-					$expl_lines  = ! empty( $f['explanation'] ) ? $pdf->wrap_text( self::plain( $f['explanation'] ), 8.6, $w - 22 ) : array();
-					// Height model matched to the draw step
-					// below: title baselines step 12.5 from
-					// top-11, the first explanation baseline
-					// sits 12 below the last title baseline,
-					// explanation lines step 11.3, and the
-					// block ends 8 below the last baseline.
-					$h           = count( $title_lines ) * 12.5 + ( empty( $expl_lines ) ? 8 : count( $expl_lines ) * 11.3 + 8 );
-					$flat[]      = array( $page_label, $chip_w, $title_lines, $expl_lines, $h );
+					$n++;
+					$title = self::plain( isset( $f['title'] ) ? $f['title'] : '' );
+					$expl  = ! empty( $f['explanation'] ) ? self::plain( $f['explanation'] ) : '';
+					$key   = $title . "\n" . $expl;
+					if ( ! isset( $index[ $key ] ) ) {
+						$index[ $key ] = count( $entries );
+						$entries[]     = array(
+							'title' => $title,
+							'expl'  => $expl,
+							'count' => 0,
+							'pages' => array(),
+							'ord'   => count( $entries ),
+						);
+					}
+					$e = $index[ $key ];
+					$entries[ $e ]['count']++;
+					if ( ! isset( $entries[ $e ]['pages'][ $page_label ] ) ) {
+						$entries[ $e ]['pages'][ $page_label ] = 0;
+					}
+					$entries[ $e ]['pages'][ $page_label ]++;
 				}
 			}
-			if ( empty( $flat ) ) {
+			if ( empty( $entries ) ) {
 				continue;
 			}
-			// Keep the group header with its first finding.
-			$pdf->need( 31 + $flat[0][4] );
+			// Entries: count descending, ties by first
+			// appearance.
+			usort(
+				$entries,
+				function ( $a, $b ) {
+					if ( $a['count'] !== $b['count'] ) {
+						return $b['count'] - $a['count'];
+					}
+					return $a['ord'] - $b['ord'];
+				}
+			);
+			// Measure every entry: title lines (leaving room
+			// for the count pill on the first line), the
+			// explanation once, and the wrapped page-tag
+			// lines. Height model matched to the draw step
+			// below: title baselines step 12.5 from top-11,
+			// the first explanation baseline sits 12 below
+			// the last title baseline, explanation lines
+			// step 11.3, the "On these pages:" label sits
+			// 13.5 below the last content baseline (or the
+			// title when there is no explanation), tag rows
+			// step 15.5, and the block ends 8 below the
+			// last tag row's baseline.
+			$measured = array();
+			foreach ( $entries as $e ) {
+				$pill_text  = sprintf( /* translators: %d: times found */ _n( 'Found %d time', 'Found %d times', $e['count'], 'equalfix' ), $e['count'] );
+				$pill_w     = $pdf->text_width( $pill_text, 8.4 ) + 13;
+				$title_lines = $pdf->wrap_text( $e['title'], 10.2, $w - $pill_w - 18 );
+				$expl_lines  = '' !== $e['expl'] ? $pdf->wrap_text( $e['expl'], 8.8, $w - 8 ) : array();
+				$tags        = array();
+				foreach ( $e['pages'] as $label => $c ) {
+					$tag_text = $label . ' ×' . $c;
+					$tag_w    = min( 250, $pdf->text_width( $tag_text, 8 ) + 12 );
+					$tags[]   = array( $tag_text, $tag_w, $pdf->fit_size( $tag_text, 8, $tag_w - 8 ) );
+				}
+				$tag_rows = 0;
+				$tx       = 0;
+				foreach ( $tags as $tag ) {
+					if ( $tx > 0 && $tx + $tag[1] > $w - 8 ) {
+						$tag_rows++;
+						$tx = 0;
+					}
+					$tx += $tag[1] + 5;
+				}
+				if ( ! empty( $tags ) ) {
+					$tag_rows++;
+				}
+				$h          = count( $title_lines ) * 12.5 + ( empty( $expl_lines ) ? 0 : count( $expl_lines ) * 11.3 + 1.5 ) + 13.5 + $tag_rows * 15.5 + 8;
+				$measured[] = array( $e, $pill_text, $pill_w, $title_lines, $expl_lines, $tags, $h );
+			}
+			// Keep the group header with its first entry.
+			$pdf->need( 31 + $measured[0][6] );
 			$draw_group_header( $slug, $n );
-			foreach ( $flat as $fi => $f ) {
-				list( $page_label, $chip_w, $title_lines, $expl_lines, $h ) = $f;
-				if ( $fi > 0 && $pdf->need( $h ) ) {
+			foreach ( $measured as $mi => $m ) {
+				list( $e, $pill_text, $pill_w, $title_lines, $expl_lines, $tags, $h ) = $m;
+				if ( $mi > 0 && $pdf->need( $h ) ) {
 					$draw_group_header( $slug, $n );
 				}
 				$top = $pdf->cursor();
 				$ty  = $top - 11;
 				foreach ( $title_lines as $line ) {
-					$pdf->draw_text( $line, $left + 4, $ty, 9.8, 'F2', $p['slate'] );
+					$pdf->draw_text( $line, $left + 4, $ty, 10.2, 'F2', $p['slate'] );
 					$ty -= 12.5;
 				}
-				$pdf->draw_rect( $left + $w - $chip_w - 2, $top - 16, $chip_w, 13.5, $p['chip_bg'], null, 4 );
-				$cs = $pdf->fit_size( $page_label, 7.8, $chip_w - 8 );
-				$pdf->draw_text( $page_label, $left + $w - $chip_w - 2 + $chip_w / 2, $top - 11.8, $cs, 'F2', $p['blue'], 'center' );
-				$ey = $top - count( $title_lines ) * 12.5 - 10.5;
-				foreach ( $expl_lines as $line ) {
-					$pdf->draw_text( $line, $left + 4, $ey, 8.6, 'F1', $p['slate_soft'] );
-					$ey -= 11.3;
+				// Count pill, top right: light amber fill,
+				// dark navy text, as in the approved sample.
+				$pdf->draw_rect( $left + $w - $pill_w - 2, $top - 15.5, $pill_w, 13.5, '#fef3c7', null, 4 );
+				$pdf->draw_text( $pill_text, $left + $w - $pill_w - 2 + $pill_w / 2, $top - 11.3, 8.4, 'F2', $p['navy'], 'center' );
+				$last = $top - count( $title_lines ) * 12.5 + 1.5;
+				if ( ! empty( $expl_lines ) ) {
+					$ey = $top - count( $title_lines ) * 12.5 - 10.5;
+					foreach ( $expl_lines as $line ) {
+						$pdf->draw_text( $line, $left + 4, $ey, 8.8, 'F1', $p['slate_soft'] );
+						$ey -= 11.3;
+					}
+					$last = $ey + 11.3;
+				}
+				$py = $last - 13.5;
+				$pdf->draw_text( __( 'On these pages:', 'equalfix' ), $left + 4, $py, 8, 'F2', $p['slate_pale'] );
+				$tx = $left + 4 + $pdf->text_width( __( 'On these pages:', 'equalfix' ), 8 ) + 7;
+				foreach ( $tags as $tag ) {
+					if ( $tx > $left + 4 && $tx + $tag[1] > $left + $w - 4 ) {
+						$py -= 15.5;
+						$tx  = $left + 4;
+					}
+					$pdf->draw_rect( $tx, $py - 3.2, $tag[1], 13, $p['chip_bg'], null, 4 );
+					$pdf->draw_text( $tag[0], $tx + $tag[1] / 2, $py, $tag[2], 'F2', $p['blue'], 'center' );
+					$tx += $tag[1] + 5;
 				}
 				$pdf->draw_rect( $left, $top - $h + 2.5, $w, 0.6, $p['border'] );
 				$pdf->set_cursor( $top - $h );
