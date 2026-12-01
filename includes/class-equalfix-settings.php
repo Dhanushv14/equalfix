@@ -3541,8 +3541,18 @@ class EqualFix_Settings {
 		if ( ! class_exists( 'EqualFix_Pro_Licence' ) || ! EqualFix_Pro_Licence::is_active() ) {
 			$this->redirect_error( 'overview', __( 'Pro fixes need an active licence first. Add your key in Settings, then turn this switch on.', 'equalfix' ) );
 		}
+		// One-click batch: clear any stale drafting receipt
+		// before the flip, so the notice below can only ever
+		// describe THIS flip's drafting run.
+		delete_transient( 'equalfix_pro_auto_alt_notice' );
 		EqualFix_Pro_Settings::set_fix_scope_all();
-		$this->redirect( 'overview', __( 'Pro fixes are on — the full Pro fix set is now being applied to your site’s rendered pages.', 'equalfix' ) );
+		$message = __( 'Pro fixes are on. The full Pro fix set is now being applied to your pages as they load.', 'equalfix' );
+		$notice  = get_transient( 'equalfix_pro_auto_alt_notice' );
+		if ( is_array( $notice ) && ! empty( $notice['approved'] ) ) {
+			delete_transient( 'equalfix_pro_auto_alt_notice' );
+			$message .= ' ' . sprintf( /* translators: %d: AI alt-text drafts applied by the switch flip */ _n( '%d AI alt-text draft was drafted and applied for you.', '%d AI alt-text drafts were drafted and applied for you.', (int) $notice['approved'], 'equalfix' ), (int) $notice['approved'] );
+		}
+		$this->redirect( 'overview', $message );
 	}
 
 	/**
@@ -10365,7 +10375,7 @@ class EqualFix_Settings {
 				<div class="eqf-fixctl-row">
 					<div class="eqf-fixctl-text">
 						<p class="eqf-fixctl-name"><?php esc_html_e( 'Pro fixes', 'equalfix' ); ?></p>
-						<p class="eqf-fixctl-sub"><?php esc_html_e( 'Apply every Pro fix type to your pages at render time.', 'equalfix' ); ?></p>
+						<p class="eqf-fixctl-sub"><?php esc_html_e( 'Apply every Pro fix type to your pages at render time. Turning it on also drafts alt text for images that need a description and applies those drafts for you.', 'equalfix' ); ?></p>
 						<?php if ( empty( $pro['present'] ) ) : ?>
 							<p class="eqf-fixctl-state eqf-fixctl-lock"><?php esc_html_e( '🔒 Locked · Pro isn’t installed yet.', 'equalfix' ); ?></p>
 							<p class="eqf-fixctl-note"><?php esc_html_e( 'Heading order, menu states, table headers, redundant links, and WooCommerce labelling, applied at render time like the free set.', 'equalfix' ); ?></p>
@@ -10378,6 +10388,9 @@ class EqualFix_Settings {
 							<p class="eqf-fixctl-state"><span class="eqd-autofix-dot" aria-hidden="true"></span><?php echo esc_html( sprintf( _n( 'On · %d problem fixed', 'On · %d problems fixed', $pro_fixed_n, 'equalfix' ), $pro_fixed_n ) ); ?><?php echo '' !== $fmt_ts( $pro_since ) ? esc_html( sprintf( __( ' · since %s', 'equalfix' ), $fmt_ts( $pro_since ) ) ) : ''; ?></p>
 							<?php if ( $pro_rules_n > 0 ) : ?>
 								<p class="eqf-fixctl-note"><?php echo esc_html( sprintf( _n( '%d of these problems is fixed by a rule you approved in AI suggestions. The rule stays live only while this set is on, and turning this set off pauses it too.', '%d of these problems are fixed by rules you approved in AI suggestions. The rules stay live only while this set is on, and turning this set off pauses them too.', $pro_rules_n, 'equalfix' ), $pro_rules_n ) ); ?></p>
+							<?php endif; ?>
+							<?php if ( false !== get_transient( 'equalfix_pro_generation_lock' ) ) : ?>
+								<p class="eqf-fixctl-note"><?php esc_html_e( 'Drafting alt text for your images now. The fixed counts update when the drafts land.', 'equalfix' ); ?></p>
 							<?php endif; ?>
 							<p class="eqf-fixctl-links"><a href="<?php echo esc_url( $this->tab_url( $pro['shell'] ? 'pro-fixb' : 'pro' ) ); ?>"><?php esc_html_e( 'Choose what’s included', 'equalfix' ); ?></a></p>
 						<?php else : ?>

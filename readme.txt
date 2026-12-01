@@ -4,7 +4,7 @@ Tags: accessibility, a11y, alt text, aria, wcag
 Requires at least: 6.0
 Tested up to: 7.1.4
 Requires PHP: 7.4
-Stable tag: 1.20.0
+Stable tag: 1.21.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -153,6 +153,10 @@ The only exceptions are the owner-initiated calls described under External Servi
 6. History. Every scan on record, with the issues trend over time. Pro adds scheduled monitoring and the dated PDF remediation report from this tab.
 
 == Changelog ==
+
+= 1.21.0 =
+* Pro fixes now take one click (with Pro 1.16.0): turning the Pro fixes switch on also drafts alt text for the images in your latest check that need a description and applies the drafts for you. The separate trip to Issues to draft and approve each batch is gone.
+* The Pro fixes card now says what the switch covers, and shows a note while alt text drafts are being made.
 
 = 1.20.0 =
 * The client report now shows what EqualFix is fixing: a Fixed with EqualFix section lists the issues from the latest check that EqualFix fixes in the pages as they load, and the first page shows how many issues are being fixed and how many still need attention.
