@@ -357,26 +357,55 @@
 	// The stepped audit: the start answers either "continue"
 	// (follow the continuation URL — same token, same nonce —
 	// until a step finishes) or the finish payload itself.
-	function auditStep( json ) {
+	// Each "continue" answer carries the progress counts the
+	// step just saved, and the busy line updates from them.
+	function auditStep( json, statusEl ) {
 		var data = json.data || {};
 		if ( json.success && data.status === 'continue' && data.continue_url ) {
+			if ( statusEl ) {
+				setAuditProgress( statusEl, data );
+			}
 			return window.fetch( data.continue_url, { credentials: 'same-origin' } )
 				.then( function ( res ) { return res.json(); } )
-				.then( auditStep );
+				.then( function ( next ) { return auditStep( next, statusEl ); } );
 		}
 		return data;
 	}
 
+	// The audit busy line: pages checked so far, from the
+	// step's own counts — or, before the first page (the
+	// discovery step), the finding-pages line. The status
+	// element carries a spinner span plus a text node; only
+	// the text is replaced, so the spinner survives.
+	function setAuditProgress( statusEl, data ) {
+		var done = parseInt( data.pages_done, 10 ) || 0;
+		var total = parseInt( data.pages_total, 10 ) || 0;
+		var text = total > 0
+			? 'Checking your site. ' + done + ' of ' + total + ' pages checked so far.'
+			: 'Checking your site. Finding your pages.';
+		var nodes = statusEl.childNodes;
+		for ( var i = nodes.length - 1; i >= 0; i-- ) {
+			if ( nodes[ i ].nodeType === 3 ) {
+				nodes[ i ].nodeValue = ' ' + text;
+				return;
+			}
+		}
+		statusEl.appendChild( document.createTextNode( text ) );
+	}
+
 	function auditFlow( form, submitter ) {
 		form.setAttribute( 'data-eqf-busy', '1' );
+		var statusEl = form.querySelector( '.equalfix-audit-status' );
 		postForm( form, submitter )
-			.then( auditStep )
+			.then( function ( json ) { return auditStep( json, statusEl ); } )
 			.then( function ( data ) {
 				showNotice( data.message || 'Audit complete.', ! data.ok );
 				return refreshFragment( {} );
 			} )
 			.catch( function () {
-				genericFailure();
+				// The audit flow has its own failure wording:
+				// a stopped check is resumable, not lost.
+				showNotice( 'The check stopped before it finished. The pages checked so far are saved. Open the Overview to continue the check.', true );
 				// Restore a working audit form whatever happened.
 				refreshFragment( {} ).catch( function () {} );
 			} );

@@ -70,7 +70,7 @@ class EqualFix_Guard {
 		// at once, so requiring evidence loses no protection.
 		$admin_assets = false !== stripos( $html, '/wp-admin/css/' ) && false !== stripos( $html, '/wp-admin/js/' );
 		if ( false !== stripos( $html, 'id="wpadminbar"' ) || 1 === preg_match( '/<body[^>]*class="[^"]*\bwp-admin\b/', $html ) || $admin_assets ) {
-			return self::fail( 'admin_document', 'The scan received an admin page instead of this page, so it was not scanned. This can happen on hosts that rewrite admin URLs.' );
+			return self::fail( 'admin_document', 'The scan received a document containing WordPress admin content instead of this page, so it was not scanned.' );
 		}
 		if ( false !== stripos( $html, 'id="loginform"' ) || ( false !== stripos( $html, 'name="log"' ) && false !== stripos( $html, 'wp-login' ) ) ) {
 			return self::fail( 'login_wall', 'The scan received a login page instead of this page, so it was not scanned.' );

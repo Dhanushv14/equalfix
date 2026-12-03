@@ -29,6 +29,24 @@ class EqualFix_Crawler {
 	const MAX_SITEMAP_DEPTH = 3;
 
 	/**
+	 * Resumable discovery (1.22.0): the walk stops once this
+	 * many page URLs have survived the discovery filters —
+	 * twice the page cap, as margin; the audited set is fully
+	 * determined by the first MAX_PAGES survivors in walk
+	 * order, so stopping here yields the identical set an
+	 * unbounded walk would.
+	 */
+	const MAX_DISCOVERY_SURVIVORS = 50;
+
+	/**
+	 * Resumable discovery (1.22.0): backstop on the total
+	 * number of sitemap document fetches in one discovery,
+	 * retries included. The step budget is the normal bound;
+	 * this only caps a tree of pure index documents.
+	 */
+	const MAX_DISCOVERY_DOCS = 20;
+
+	/**
 	 * Why the most recent fetch() failed ('' when it succeeded).
 	 *
 	 * @var string
@@ -56,6 +74,20 @@ class EqualFix_Crawler {
 	 * @var string
 	 */
 	private $last_failure = '';
+
+	/**
+	 * The guard's reason slug for the most recent fetch()
+	 * failure when that failure was a guard rejection (one
+	 * of the guard's own reasons: 'too_small', 'no_body',
+	 * 'admin_document', 'login_wall', 'error_document',
+	 * 'marker_missing'). Empty for every other outcome.
+	 * Kept alongside the verdict's message so the audit can
+	 * store a short machine-readable trace of why a page
+	 * failed (ET-040) instead of discarding it.
+	 *
+	 * @var string
+	 */
+	private $last_guard_reason = '';
 
 	/**
 	 * Whether this request has already rendered a page internally.
@@ -110,6 +142,20 @@ class EqualFix_Crawler {
 		if ( empty( $urls ) ) {
 			$urls = $this->from_menus_and_content();
 		}
+		return $this->finalize_url_list( $urls );
+	}
+
+	/**
+	 * The closing passes every discovery route's list goes
+	 * through: trailing-slash dedupe, the homepage forced
+	 * first, and the slice to the page cap. Extracted from
+	 * discover_urls() unchanged, so the resumable walk's
+	 * output passes through exactly the same shaping.
+	 *
+	 * @param array $urls Discovered URLs.
+	 * @return array Final audit queue.
+	 */
+	private function finalize_url_list( $urls ) {
 		// One page can be discovered under two spellings (with
 		// and without the trailing slash — sitemaps do both).
 		// The monitor diff already treats those as the same
@@ -145,6 +191,304 @@ class EqualFix_Crawler {
 			array_unshift( $urls, $home );
 		}
 		return array_slice( $urls, 0, self::MAX_PAGES );
+	}
+
+	/**
+	 * Resumable discovery (1.22.0): the initial walk state.
+	 * The record is plain data — it rides the audit's stored
+	 * step state between requests, so a discovery cut by a
+	 * hosting limit resumes where it stopped instead of
+	 * restarting. Fields:
+	 * - root: which root document is current (0 =
+	 *   wp-sitemap.xml, 1 = sitemap.xml).
+	 * - stack: pending sitemap documents, last entry next;
+	 *   each entry is { url, depth, attempts, deferred }.
+	 * - visited: sitemap documents already queued or read.
+	 * - survivors: page URLs that passed the discovery
+	 *   filters, in walk order.
+	 * - seen: trailing-slash dedupe keys of the survivors.
+	 * - raw: page locs seen under the current root, before
+	 *   filtering (the root-end test from_sitemap() uses).
+	 * - docs: document fetches so far, retries included.
+	 * - missed: documents that could not be read (failed
+	 *   twice, or failed once and never retried because the
+	 *   walk ended first).
+	 * - any_failure: whether any document fetch has failed.
+	 *
+	 * @return array
+	 */
+	public function discovery_start() {
+		$root = home_url( '/wp-sitemap.xml' );
+		return array(
+			'root'        => 0,
+			'stack'       => array(
+				array(
+					'url'      => $root,
+					'depth'    => 0,
+					'attempts' => 0,
+					'deferred' => false,
+				),
+			),
+			'visited'     => array( $root => true ),
+			'survivors'   => array(),
+			'seen'        => array(),
+			'raw'         => 0,
+			'docs'        => 0,
+			'missed'      => array(),
+			'any_failure' => false,
+		);
+	}
+
+	/**
+	 * Advance the resumable sitemap walk within one step's
+	 * time budget. The budget bounds the decision to START
+	 * another document fetch; the first fetch of a step
+	 * always runs, so every step makes progress. The walk
+	 * stops early once MAX_DISCOVERY_SURVIVORS URLs have
+	 * survived the filters, and a backstop caps the total
+	 * fetches at MAX_DISCOVERY_DOCS.
+	 *
+	 * A document whose fetch fails is not dropped: it is
+	 * re-queued once, deferred, and retried in a LATER step
+	 * (the documents that cross the 15 second timeout are
+	 * cold generations; a later request reads them under a
+	 * warmer cache). A second failure records the document
+	 * in 'missed' and the walk moves on — the source never
+	 * swaps mid-walk.
+	 *
+	 * @param array         $disc       Walk state, by ref.
+	 * @param float         $deadline   Microtime after which no new fetch starts.
+	 * @param callable|null $on_progress Called after each fetch; returning
+	 *                                  false aborts the step (the caller
+	 *                                  detected a supersede).
+	 * @return string 'done' (walk complete), 'more' (budget spent or only
+	 *                deferred retries remain — continue in a later step),
+	 *                or 'aborted'.
+	 */
+	public function discovery_step( &$disc, $deadline, $on_progress = null ) {
+		// A later step retries what an earlier step deferred:
+		// the deferral lasts only for the step that saw the
+		// failure.
+		foreach ( $disc['stack'] as $i => $entry ) {
+			$disc['stack'][ $i ]['deferred'] = false;
+		}
+		$fetched = 0;
+		while ( true ) {
+			if ( count( $disc['survivors'] ) >= self::MAX_DISCOVERY_SURVIVORS ) {
+				$this->discovery_note_unread( $disc );
+				return 'done';
+			}
+			// The topmost fetchable (not deferred) entry.
+			$idx = null;
+			for ( $i = count( $disc['stack'] ) - 1; $i >= 0; $i-- ) {
+				if ( empty( $disc['stack'][ $i ]['deferred'] ) ) {
+					$idx = $i;
+					break;
+				}
+			}
+			if ( null === $idx ) {
+				if ( ! empty( $disc['stack'] ) ) {
+					// Only deferred retries remain: hand over
+					// to the next step, which begins with the
+					// retry fetch.
+					return 'more';
+				}
+				// This root's walk is over. A root that
+				// produced any raw page locs ends discovery
+				// (from_sitemap() semantics); so does the
+				// second root, whatever it produced.
+				if ( $disc['raw'] > 0 || 1 === (int) $disc['root'] ) {
+					return 'done';
+				}
+				// The first root yielded nothing at all:
+				// reset the walk state and start the second
+				// root. The failure trail (missed,
+				// any_failure) and the fetch counter carry
+				// over — they describe the whole discovery.
+				$root2             = home_url( '/sitemap.xml' );
+				$disc['root']      = 1;
+				$disc['stack']     = array(
+					array(
+						'url'      => $root2,
+						'depth'    => 0,
+						'attempts' => 0,
+						'deferred' => false,
+					),
+				);
+				$disc['visited']   = array( $root2 => true );
+				$disc['survivors'] = array();
+				$disc['seen']      = array();
+				$disc['raw']       = 0;
+				continue;
+			}
+			if ( $disc['docs'] >= self::MAX_DISCOVERY_DOCS ) {
+				$this->discovery_note_unread( $disc );
+				return 'done';
+			}
+			if ( $fetched > 0 && microtime( true ) >= $deadline ) {
+				return 'more';
+			}
+			$entry = $disc['stack'][ $idx ];
+			array_splice( $disc['stack'], $idx, 1 );
+			$disc['docs']++;
+			$fetched++;
+			$body = $this->fetch_sitemap_body( $entry['url'] );
+			if ( false === $body ) {
+				$disc['any_failure'] = true;
+				if ( $entry['attempts'] >= 1 ) {
+					$disc['missed'][] = $entry['url'];
+				} else {
+					$entry['attempts'] = 1;
+					$entry['deferred'] = true;
+					$disc['stack'][]   = $entry;
+				}
+			} else {
+				$this->discovery_consume( $disc, $body, (int) $entry['depth'] );
+			}
+			if ( null !== $on_progress && false === call_user_func( $on_progress ) ) {
+				return 'aborted';
+			}
+		}
+	}
+
+	/**
+	 * Record stack entries that were attempted once and
+	 * never retried as missed. Called when the walk ends
+	 * early (survivor stop or document guard): a document
+	 * inside the walked prefix that the walk committed to
+	 * reading and never read is incompleteness, exactly as
+	 * a twice-failed document is. Documents never fetched
+	 * because the walk stopped are NOT missed.
+	 *
+	 * @param array $disc Walk state, by ref.
+	 */
+	private function discovery_note_unread( &$disc ) {
+		foreach ( $disc['stack'] as $entry ) {
+			if ( $entry['attempts'] >= 1 ) {
+				$disc['missed'][] = $entry['url'];
+			}
+		}
+	}
+
+	/**
+	 * Fold one fetched sitemap document into the walk
+	 * state: its page locs pass the discovery filters
+	 * incrementally, in document order, and its eligible
+	 * child documents are pushed in reverse document order,
+	 * so children are visited depth-first in the order the
+	 * old recursive collector visited them. One named
+	 * difference from the recursion: a document's own page
+	 * locs are all collected before descending into its
+	 * child sitemaps, where the recursion interleaved them.
+	 * Mixed documents are rare; index documents list only
+	 * children and content documents only pages in both the
+	 * core and SEO-plugin shapes.
+	 *
+	 * @param array  $disc  Walk state, by ref.
+	 * @param string $body  Document body.
+	 * @param int    $depth Depth of this document.
+	 */
+	private function discovery_consume( &$disc, $body, $depth ) {
+		if ( ! preg_match_all( '#<loc>\s*(.*?)\s*</loc>#i', $body, $m ) ) {
+			return;
+		}
+		$children = array();
+		foreach ( $m[1] as $loc ) {
+			// <loc> values are XML text: entities in them are
+			// markup, not URL characters — decode, as the
+			// recursive collector does.
+			$loc = html_entity_decode( trim( $loc ), ENT_QUOTES, 'UTF-8' );
+			if ( '' === $loc ) {
+				continue;
+			}
+			if ( $this->is_sitemap_file( $loc ) ) {
+				if ( $depth < self::MAX_SITEMAP_DEPTH && ! isset( $disc['visited'][ $loc ] ) && $this->sitemap_descent_allowed( $loc ) ) {
+					$disc['visited'][ $loc ] = true;
+					$children[]               = array(
+						'url'      => $loc,
+						'depth'    => $depth + 1,
+						'attempts' => 0,
+						'deferred' => false,
+					);
+				}
+				continue;
+			}
+			$disc['raw']++;
+			$clean = $this->survivor_url( $loc );
+			if ( null !== $clean ) {
+				$key = untrailingslashit( $clean );
+				if ( ! isset( $disc['seen'][ $key ] ) ) {
+					$disc['seen'][ $key ] = true;
+					$disc['survivors'][]  = $clean;
+					if ( count( $disc['survivors'] ) >= self::MAX_DISCOVERY_SURVIVORS ) {
+						// The walk stops adding and stops
+						// descending the moment the survivors
+						// reach the stop.
+						return;
+					}
+				}
+			}
+		}
+		for ( $i = count( $children ) - 1; $i >= 0; $i-- ) {
+			$disc['stack'][] = $children[ $i ];
+		}
+	}
+
+	/**
+	 * The per-URL discovery filter, exactly as
+	 * same_host_only() applies it to one URL: clean the URL,
+	 * and keep it when its host is unparseable or matches
+	 * the home host. Returns the cleaned URL, or null when
+	 * the URL does not survive.
+	 *
+	 * @param string $loc Page URL from a sitemap.
+	 * @return string|null
+	 */
+	private function survivor_url( $loc ) {
+		$url = esc_url_raw( trim( $loc ) );
+		if ( '' === $url ) {
+			return null;
+		}
+		$host     = wp_parse_url( home_url(), PHP_URL_HOST );
+		$url_host = wp_parse_url( $url, PHP_URL_HOST );
+		if ( $url_host && strtolower( $url_host ) !== strtolower( $host ) ) {
+			return null;
+		}
+		return $url;
+	}
+
+	/**
+	 * Finish a completed walk: the audit queue plus the
+	 * completeness summary the run state carries to
+	 * finish_audit(). With no survivors the menu-and-content
+	 * fallback supplies the queue — the only point at which
+	 * the source ever swaps, and it is recorded in the
+	 * summary. The queue goes through the same closing
+	 * passes as discover_urls().
+	 *
+	 * @param array $disc Walk state.
+	 * @return array { 0: queue, 1: { missed, missed_urls, fallback, complete } }
+	 */
+	public function discovery_finish( $disc ) {
+		$fallback = false;
+		if ( ! empty( $disc['survivors'] ) ) {
+			$urls = $disc['survivors'];
+		} else {
+			$urls     = $this->from_menus_and_content();
+			$fallback = true;
+		}
+		$missed  = array_values( array_unique( isset( $disc['missed'] ) ? $disc['missed'] : array() ) );
+		$summary = array(
+			'missed'      => count( $missed ),
+			'missed_urls' => array_slice( $missed, 0, 10 ),
+			'fallback'    => $fallback,
+			// Complete when every document the walk attempted
+			// was eventually read. A fallback with no fetch
+			// failures is complete: the list was read, it was
+			// just empty.
+			'complete'    => 0 === count( $missed ) && ! ( $fallback && ! empty( $disc['any_failure'] ) ),
+		);
+		return array( $this->finalize_url_list( $urls ), $summary );
 	}
 
 	/**
@@ -423,6 +767,18 @@ class EqualFix_Crawler {
 	}
 
 	/**
+	 * The guard's reason slug for the most recent fetch()
+	 * failure when the guard rejected the captured document
+	 * (ET-040), mirroring last_failure_kind() / last_error().
+	 * Empty when the last fetch did not end in a rejection.
+	 *
+	 * @return string
+	 */
+	public function last_guard_reason() {
+		return $this->last_guard_reason;
+	}
+
+	/**
 	 * Fetch a page's rendered HTML.
 	 *
 	 * The HTTP fetch is always tried first. When it fails — the
@@ -436,10 +792,12 @@ class EqualFix_Crawler {
 	 * @return string|false HTML on success, false on failure.
 	 */
 	public function fetch( $url ) {
-		$this->last_mode    = '';
-		$this->last_failure = '';
-		$guard_error        = '';
-		$html               = $this->fetch_http( $url );
+		$this->last_mode        = '';
+		$this->last_failure     = '';
+		$this->last_guard_reason = '';
+		$guard_error            = '';
+		$guard_reason           = '';
+		$html                   = $this->fetch_http( $url );
 		if ( false !== $html ) {
 			// 1.0 guard layer: a 200 response is not proof the
 			// document is the requested page (soft-404s, login
@@ -451,8 +809,9 @@ class EqualFix_Crawler {
 				$this->last_mode = 'http';
 				return $html;
 			}
-			$guard_error = $verdict['message'];
-			$html        = false;
+			$guard_error  = $verdict['message'];
+			$guard_reason = $verdict['reason'];
+			$html         = false;
 		}
 		$http_error = $this->last_error;
 		$html       = $this->render_internally( $url );
@@ -466,8 +825,9 @@ class EqualFix_Crawler {
 			}
 			// The render produced a document, but not verifiably
 			// this page — the page fails honestly, with the reason.
-			$this->last_failure = 'guard';
-			$this->last_error   = $verdict['message'];
+			$this->last_failure      = 'guard';
+			$this->last_error        = $verdict['message'];
+			$this->last_guard_reason = $verdict['reason'];
 			return false;
 		}
 		// Both paths failed. A 'deferred' render outranks every
@@ -480,8 +840,9 @@ class EqualFix_Crawler {
 			return false;
 		}
 		if ( '' !== $guard_error ) {
-			$this->last_failure = 'guard';
-			$this->last_error   = $guard_error;
+			$this->last_failure      = 'guard';
+			$this->last_error        = $guard_error;
+			$this->last_guard_reason = $guard_reason;
 			return false;
 		}
 		$this->last_error = $http_error;
@@ -611,6 +972,10 @@ class EqualFix_Crawler {
 			'ua'           => isset( $_SERVER['HTTP_USER_AGENT'] ) ? $_SERVER['HTTP_USER_AGENT'] : null,
 			'user'         => get_current_user_id(),
 			'admin_bar'    => isset( $GLOBALS['show_admin_bar'] ) ? $GLOBALS['show_admin_bar'] : null,
+			// ET-040: the admin bar OBJECT, snapshotted with
+			// everything else the render moves (see the
+			// set-aside in the render setup below).
+			'wp_admin_bar' => isset( $GLOBALS['wp_admin_bar'] ) ? $GLOBALS['wp_admin_bar'] : null,
 			'redirect_hook' => isset( $wp_filter['template_redirect'] ) ? clone $wp_filter['template_redirect'] : null,
 		);
 
@@ -621,6 +986,22 @@ class EqualFix_Crawler {
 			// gets — no admin bar, no member-only chrome.
 			wp_set_current_user( 0 );
 			$GLOBALS['show_admin_bar'] = false;
+			// ET-040: set the admin bar OBJECT aside for the
+			// render. Core's is_admin_bar_showing() returns
+			// true unconditionally inside an admin request —
+			// before the show_admin_bar flag above is ever
+			// consulted — so in the audit's own admin request
+			// the bar renderer can still print its (near-empty)
+			// shell into the captured page whenever the object
+			// exists at render time, and the capture guard
+			// then rejects the site's own page as an admin
+			// document. Whether the object exists is hook
+			// timing (it is created on admin_init), which made
+			// the failure intermittent. With no object in
+			// existence, wp_admin_bar_render() returns early
+			// in any context; restore_render_state() puts the
+			// object back on every exit path.
+			$GLOBALS['wp_admin_bar'] = null;
 			// The audit's own bypass signal, mirroring the HTTP
 			// fetch's user-agent, so fix engines stand down.
 			$_SERVER['HTTP_USER_AGENT'] = 'EqualFix-Accessibility-Audit/1.0 (+local site audit; internal render)';
@@ -841,6 +1222,11 @@ class EqualFix_Crawler {
 			unset( $GLOBALS['show_admin_bar'] );
 		} else {
 			$GLOBALS['show_admin_bar'] = $saved['admin_bar'];
+		}
+		if ( ! isset( $saved['wp_admin_bar'] ) || null === $saved['wp_admin_bar'] ) {
+			unset( $GLOBALS['wp_admin_bar'] );
+		} else {
+			$GLOBALS['wp_admin_bar'] = $saved['wp_admin_bar'];
 		}
 		if ( null === $saved['redirect_hook'] ) {
 			unset( $wp_filter['template_redirect'] );
