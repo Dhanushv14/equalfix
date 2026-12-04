@@ -5155,7 +5155,31 @@ class EqualFix_Settings {
 			return;
 		}
 		$result = get_option( self::AUDIT_OPTION, null );
-		if ( ! is_array( $result ) || empty( $result['step_state'] ) || ! hash_equals( (string) $result['step_state']['token'], $token ) ) {
+		if ( is_array( $result ) && empty( $result['step_state'] ) ) {
+			// No live run behind this URL. On the AJAX chain a
+			// COMPLETE record means the browser lost the finish
+			// step's answer and re-fired the same URL (ET-042):
+			// the honest answer is the finish payload itself,
+			// re-derived from the stored record (see
+			// stored_finish_message), so the chain ends on the
+			// completion notice instead of reading an admin
+			// page load as a failed step and halting above a
+			// finished audit. Read-only: nothing is written,
+			// and the nonce verified above gates this exactly
+			// as it gates a live step. The classic path is
+			// untouched — without the AJAX flag this still
+			// just returns and the admin page loads as before.
+			if ( ! empty( $result['complete'] ) && ! empty( $_GET['equalfix_ajax'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- the continuation nonce was verified above.
+				$this->ajax_mode = true;
+				try {
+					$this->redirect( 'audit', $this->stored_finish_message( $result ) );
+				} catch ( EqualFix_Ajax_Done $done ) {
+					$this->ajax_respond( $done->payload );
+				}
+			}
+			return;
+		}
+		if ( ! is_array( $result ) || ! hash_equals( (string) $result['step_state']['token'], $token ) ) {
 			return;
 		}
 		// Smooth batch: an AJAX continuation (the flag rides the
@@ -5172,6 +5196,49 @@ class EqualFix_Settings {
 			wp_send_json_success( array( 'message' => '' ) );
 		}
 		$this->audit_step( $result['step_state'] );
+	}
+
+	/**
+	 * The finish message for a completed run, re-derived
+	 * from its stored record (ET-042): the same three-way
+	 * selection finish_audit() makes — nothing scanned, the
+	 * repeated-page wall, or the completion line in
+	 * problems, pages and findings — from the record's own
+	 * fields (the coverage model over the record,
+	 * pages_scanned, total, pages_rendered), so a re-fired
+	 * continuation URL can answer the finish payload the
+	 * browser lost. The strings are finish_audit()'s own,
+	 * unchanged.
+	 *
+	 * @param array $result Stored completed audit record.
+	 * @return string
+	 */
+	private function stored_finish_message( $result ) {
+		$ok = isset( $result['pages_scanned'] ) ? (int) $result['pages_scanned'] : 0;
+		if ( 0 === $ok ) {
+			return __( 'Audit failed: none of your pages could be fetched, so nothing was scanned. This is not a clean result — see the Overview for what to do next.', 'equalfix' );
+		}
+		if ( ! empty( $result['wall'] ) ) {
+			return sprintf( /* translators: 1: repeated pages, 2: pages fetched */ __( 'Audit limited: %1$d of the %2$d pages fetched returned exactly the same page — your site is likely showing a coming-soon or maintenance page to visitors, so most pages were not really checked. See the Overview for details.', 'equalfix' ), (int) $result['wall']['repeated'], (int) $result['wall']['of'] );
+		}
+		$finish_model = $this->coverage_model( $result, self::get() );
+		$total        = isset( $result['total'] ) ? (int) $result['total'] : 0;
+		$message      = sprintf(
+			/* translators: 1: problems phrase, 2: pages phrase, 3: findings phrase */
+			__( 'Audit complete: %1$s across %2$s (%3$s).', 'equalfix' ),
+			sprintf( _n( '%d problem', '%d problems', (int) $finish_model['d_total'], 'equalfix' ), (int) $finish_model['d_total'] ),
+			sprintf( _n( '%d page', '%d pages', $ok, 'equalfix' ), $ok ),
+			sprintf( _n( '%d finding', '%d findings', $total, 'equalfix' ), $total )
+		);
+		$rendered = isset( $result['pages_rendered'] ) ? (int) $result['pages_rendered'] : 0;
+		if ( $rendered > 0 ) {
+			$message .= ' ' . sprintf(
+				/* translators: %d: number of pages rendered inside WordPress */
+				_n( '%d of those pages could not be fetched, so it was rendered inside WordPress instead.', '%d of those pages could not be fetched, so they were rendered inside WordPress instead.', $rendered, 'equalfix' ),
+				$rendered
+			);
+		}
+		return $message;
 	}
 
 	/**
