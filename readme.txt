@@ -4,7 +4,7 @@ Tags: accessibility, a11y, alt text, aria, wcag
 Requires at least: 6.0
 Tested up to: 7.1.4
 Requires PHP: 7.4
-Stable tag: 1.23.0
+Stable tag: 1.25.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -153,6 +153,12 @@ The only exceptions are the owner-initiated calls described under External Servi
 6. History. Every scan on record, with the issues trend over time. Pro adds scheduled monitoring and the dated PDF remediation report from this tab.
 
 == Changelog ==
+
+= 1.25.0 =
+* A check's progress saves are now fenced: if two continuations of the same check ever overlap (a request the host kept alive after its answer was dropped, or a second tab continuing the same check), the one that has been overtaken stops instead of overwriting the other's progress, so pages are no longer lost between steps. A finished check now records which run produced it, so a late continuation from an older run is told it was superseded instead of being shown the newer run's completion message. If a page render ends the request after the page output was already sent, the check now carries the browser to the next step with a page refresh and a plain link instead of ending on the interrupted page. The three "alt text repeats" findings from 1.24.0 now count toward the findings AI Vision can draft, matching the Pro queue.
+
+= 1.24.0 =
+* Counts now agree everywhere. The Overview, the client report and the statement all headline the number of distinct problems, and the report's summary and detail tables read one set of totals, so the same check can no longer print two different figures. A control hidden inside a repeated component (such as a mobile menu on every page) is now reported once per container instead of once per element, and a missing skip link is reported once for the whole site instead of once per page. Images that share a description are only flagged when they lead to different places, alt text is no longer judged by the shape of its letters (real descriptions in other languages were flagged as placeholder typing), alt text that repeats the image title, the link text or the figure caption is now flagged, and a new dismissal reason names a finding as a false positive. A check that only saw a repeated holding page now produces a report labelled "Scan limited" with no checks-passed claim, and it does not use one of the month's free reports. A fix that replaces an attribute value can no longer splice the new value into the middle of another attribute's value.
 
 = 1.23.0 =
 * The site check now resumes itself when a step is cut off. If the host kills a request partway through a step, the check waits and fires the same step again instead of stopping and waiting for a click on Continue, so a check on a slow host can finish on its own. Continuing a check that stopped earlier now resumes it the same way.

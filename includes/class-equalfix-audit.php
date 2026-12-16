@@ -294,7 +294,13 @@ class EqualFix_Audit {
 		// judged with the whole page in view. The same exclusions
 		// as the main loop apply: not-presented subtrees and
 		// AT-hidden images never enter the census.
-		$alt_census = array();
+		// Per-alt image list in document order (1.24.0): each
+		// entry's src and DESTINATION (where the image leads).
+		// The duplicate test needs both: the same alt on images
+		// that lead to the SAME place (a logo strip, a card
+		// grid) misleads nobody, so it is not flagged; the same
+		// alt on images leading to DIFFERENT places is.
+		$alt_images = array();
 		foreach ( $dom->getElementsByTagName( 'img' ) as $census_img ) {
 			if ( $this->element_not_presented( $census_img ) ) {
 				continue;
@@ -309,9 +315,15 @@ class EqualFix_Audit {
 			if ( '' === $census_alt ) {
 				continue;
 			}
-			$alt_census[ $census_alt ][ $census_img->getAttribute( 'src' ) ] = true;
+			$alt_images[ $census_alt ][] = array(
+				'src'  => $census_img->getAttribute( 'src' ),
+				'dest' => $this->image_destination( $census_img, $url ),
+			);
 		}
-		$alt_seen = array();
+		// Document-order position of each alt's occurrences,
+		// counted over the same census-eligible set the main
+		// loop walks (position 0 is the first occurrence).
+		$alt_positions = array();
 		foreach ( $dom->getElementsByTagName( 'img' ) as $img ) {
 			// Not presented at all (loop round 2, R2-02): an
 			// image inside a subtree nobody is shown — a
@@ -335,6 +347,19 @@ class EqualFix_Audit {
 				// readers announce it verbatim. Flag it for a
 				// human-written description.
 				$alt_text = trim( $img->getAttribute( 'alt' ) );
+				// This image's document-order position among
+				// the census-eligible occurrences of its alt
+				// (1.24.0): the duplicate test below is defined
+				// over first-vs-later occurrences of the alt
+				// itself, so the position is counted here, for
+				// every non-empty alt, before any branch of the
+				// quality chain claims the image.
+				$norm_alt = strtolower( trim( preg_replace( '/\s+/', ' ', $alt_text ) ) );
+				$alt_pos  = 0;
+				if ( '' !== $alt_text ) {
+					$alt_pos = isset( $alt_positions[ $norm_alt ] ) ? $alt_positions[ $norm_alt ] : 0;
+					$alt_positions[ $norm_alt ] = $alt_pos + 1;
+				}
 				if ( '' !== $alt_text && self::alt_is_filename_or_redundant( $alt_text, $img->getAttribute( 'src' ) ) ) {
 					$findings[] = $this->finding(
 						self::CAT_REVIEW, 'moderate', '1.1.1',
@@ -342,31 +367,57 @@ class EqualFix_Audit {
 						'This image\'s alt text is or starts with a file name, or contains a redundant phrase like "image of" — screen readers announce it verbatim, and it describes the file rather than what the image shows. A human should replace it with a short description of the image, or with alt="" if the image is purely decorative.',
 						$url, $dom->saveHTML( $img )
 					);
+				} elseif ( '' !== $alt_text && '' !== ( $repeat_kind = $this->alt_repeat_kind( $img, $norm_alt ) ) ) {
+					// Alt repeats nearby text (1.24.0): the alt
+					// is word-for-word the image's own title,
+					// the text of the link around it, or its
+					// figure caption. Screen reader users hear
+					// the same words twice; the alt adds
+					// nothing. One finding per image, as with
+					// every branch of this chain.
+					$repeat_titles = array(
+						'title'   => 'Alt text repeats the image title',
+						'link'    => 'Alt text repeats the link text',
+						'caption' => 'Alt text repeats the figure caption',
+					);
+					$repeat_explanations = array(
+						'title'   => 'This image\'s alt text repeats its title attribute word for word. Screen readers may announce the same words twice, and a title is not a description of the image. Replace the alt text with a short description of what the image shows, or with alt="" if the image is purely decorative.',
+						'link'    => 'This image\'s alt text repeats the text of the link around it word for word. Screen reader users hear the same words twice for one control. Give the image its own short description of what it shows, or alt="" if the link text already says everything.',
+						'caption' => 'This image\'s alt text repeats its figure caption word for word. Screen reader users hear the same words twice. Replace the alt text with a short description of what the image shows, or with alt="" if the caption already says everything.',
+					);
+					$findings[] = $this->finding(
+						self::CAT_REVIEW, 'moderate', '1.1.1',
+						$repeat_titles[ $repeat_kind ],
+						$repeat_explanations[ $repeat_kind ],
+						$url, $dom->saveHTML( $img )
+					);
 				} elseif ( '' !== $alt_text ) {
-					// Duplicate alt (2026-11-15 batch, P1): the same
-					// alt on a different image elsewhere on this page.
-					// The first occurrence is left alone — it may be
-					// the correct one; every later occurrence is
-					// flagged so each image can get its own words.
-					$norm_alt    = strtolower( trim( preg_replace( '/\s+/', ' ', $alt_text ) ) );
-					$occurrences = isset( $alt_census[ $norm_alt ] ) ? count( $alt_census[ $norm_alt ] ) : 0;
-					if ( $occurrences >= 2 ) {
-						if ( isset( $alt_seen[ $norm_alt ] ) ) {
-							$findings[] = $this->finding(
-								self::CAT_REVIEW, 'moderate', '1.1.1',
-								'Duplicate alt text',
-								'This image has the same alt text as another image on this page. Screen reader users hear one description for different images and cannot tell them apart. Each image needs its own short description of what it shows, or alt="" if it is purely decorative.',
-								$url, $dom->saveHTML( $img )
-							);
-						} else {
-							$alt_seen[ $norm_alt ] = true;
-						}
+					// Duplicate alt (2026-11-15 batch, P1;
+					// destination test added 1.24.0): the same
+					// alt on a different image elsewhere on this
+					// page, where the images lead to DIFFERENT
+					// places. The first occurrence is left
+					// alone — it may be the correct one; every
+					// later occurrence is flagged so each image
+					// can get its own words. Images sharing an
+					// alt and a destination (a logo strip, a
+					// card grid) are not flagged: one
+					// description for images that do the same
+					// thing misleads nobody (the EDAC rule, per
+					// the competitor study).
+					if ( $this->alt_is_duplicate( $norm_alt, $alt_pos, $img, $url, $alt_images ) ) {
+						$findings[] = $this->finding(
+							self::CAT_REVIEW, 'moderate', '1.1.1',
+							'Duplicate alt text',
+							'This image has the same alt text as another image on this page, and the images lead to different places. Screen reader users hear one description for different images and cannot tell them apart. Each image needs its own short description of what it shows, or alt="" if it is purely decorative.',
+							$url, $dom->saveHTML( $img )
+						);
 					} elseif ( self::alt_looks_like_junk( $alt_text ) ) {
 						// Placeholder / stuffed alt (2026-11-15 batch, P2).
 						$findings[] = $this->finding(
 							self::CAT_REVIEW, 'moderate', '1.1.1',
 							'Alt text looks like placeholder text or keyword stuffing',
-							'This image\'s alt text does not read as a description of the image — it looks like placeholder typing or a list of keywords. Screen reader users hear it verbatim. Replace it with a short description of what the image shows, or with alt="" if the image is purely decorative.',
+							'This image\'s alt text does not read as a description of the image: it is a single generic word like "image" or "logo", or the same word repeated like a list of keywords. Screen reader users hear it verbatim. Replace it with a short description of what the image shows, or with alt="" if the image is purely decorative.',
 							$url, $dom->saveHTML( $img )
 						);
 					} elseif ( self::alt_is_overlong( $alt_text ) ) {
@@ -452,6 +503,187 @@ class EqualFix_Audit {
 				);
 			}
 		}
+	}
+
+	/**
+	 * Where an image leads (1.24.0): the href of its nearest
+	 * enclosing link, normalised against the page URL, or —
+	 * for an unlinked image — its own src, which is unique
+	 * per image by construction. Two images share a
+	 * destination only when a visitor activating either one
+	 * ends up in the same place.
+	 *
+	 * @param DOMElement $img      Image.
+	 * @param string     $page_url The audited page's URL.
+	 * @return string Normalised destination.
+	 */
+	private function image_destination( DOMElement $img, $page_url ) {
+		$node = $img->parentNode;
+		while ( $node && XML_ELEMENT_NODE === $node->nodeType ) {
+			if ( 'a' === strtolower( $node->tagName ) && $node->hasAttribute( 'href' ) ) {
+				return $this->normalise_destination( $node->getAttribute( 'href' ), $page_url );
+			}
+			$node = $node->parentNode;
+		}
+		return $img->getAttribute( 'src' );
+	}
+
+	/**
+	 * Normalise a link href against the page URL (1.24.0):
+	 * the fragment is stripped (a link to another section
+	 * of the same page still leads to this page), and
+	 * relative forms are resolved to absolute so that
+	 * "/about/", "about/" and the full URL compare equal
+	 * when they name the same place.
+	 *
+	 * @param string $href     Raw href attribute.
+	 * @param string $page_url The audited page's URL.
+	 * @return string
+	 */
+	private function normalise_destination( $href, $page_url ) {
+		$href = trim( (string) $href );
+		$hash = strpos( $href, '#' );
+		if ( false !== $hash ) {
+			$href = substr( $href, 0, $hash );
+		}
+		if ( '' === $href ) {
+			// A fragment-only link leads to this page itself.
+			return (string) $page_url;
+		}
+		if ( 1 === preg_match( '#^[a-z][a-z0-9+.-]*:#i', $href ) ) {
+			return $href; // Already absolute (has a scheme).
+		}
+		$base   = wp_parse_url( (string) $page_url );
+		$scheme = isset( $base['scheme'] ) ? $base['scheme'] : 'http';
+		$host   = isset( $base['host'] ) ? $base['host'] : '';
+		$port   = isset( $base['port'] ) ? ':' . $base['port'] : '';
+		if ( 0 === strpos( $href, '//' ) ) {
+			return $scheme . ':' . $href;
+		}
+		if ( 0 === strpos( $href, '/' ) ) {
+			return $scheme . '://' . $host . $port . $href;
+		}
+		// Page-relative: resolve against the page's directory,
+		// folding "." and ".." segments.
+		$path = isset( $base['path'] ) ? (string) $base['path'] : '/';
+		$dir  = substr( $path, 0, strrpos( $path, '/' ) + 1 );
+		if ( '' === $dir ) {
+			$dir = '/';
+		}
+		$segments = array();
+		foreach ( explode( '/', $dir . $href ) as $segment ) {
+			if ( '' === $segment || '.' === $segment ) {
+				continue;
+			}
+			if ( '..' === $segment ) {
+				array_pop( $segments );
+				continue;
+			}
+			$segments[] = $segment;
+		}
+		return $scheme . '://' . $host . $port . '/' . implode( '/', $segments );
+	}
+
+	/**
+	 * The duplicate-alt test (1.24.0): this image is flagged
+	 * when it is NOT the first occurrence of its normalised
+	 * alt in document order AND another image on the page
+	 * carries the same alt with a different src AND a
+	 * different destination. The card-grid edge is a stated
+	 * judgement call, pinned by the plan's fixtures: with
+	 * destinations (x, x, y), the second AND third images
+	 * are flagged — the second one's alt fails to
+	 * distinguish it from the third.
+	 *
+	 * @param string     $norm_alt   Normalised alt text.
+	 * @param int        $position   This image's occurrence position (0 = first).
+	 * @param DOMElement $img        Image.
+	 * @param string     $page_url   The audited page's URL.
+	 * @param array      $alt_images Census list for every alt.
+	 * @return bool
+	 */
+	private function alt_is_duplicate( $norm_alt, $position, DOMElement $img, $page_url, $alt_images ) {
+		if ( $position < 1 || ! isset( $alt_images[ $norm_alt ] ) ) {
+			return false;
+		}
+		$src  = $img->getAttribute( 'src' );
+		$dest = $this->image_destination( $img, $page_url );
+		foreach ( $alt_images[ $norm_alt ] as $other ) {
+			if ( $other['src'] !== $src && $other['dest'] !== $dest ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether an image's alt repeats nearby text word for
+	 * word (1.24.0): its own title attribute, the visible
+	 * text of the link enclosing it (the image's own alt
+	 * contribution excluded), or its figure's caption.
+	 * Compared with the census normalisation (lowercase,
+	 * trimmed, whitespace-collapsed).
+	 *
+	 * @param DOMElement $img      Image.
+	 * @param string     $norm_alt Normalised alt text (non-empty).
+	 * @return string 'title', 'link', 'caption', or ''.
+	 */
+	private function alt_repeat_kind( DOMElement $img, $norm_alt ) {
+		$normalise = function ( $text ) {
+			return strtolower( trim( preg_replace( '/\s+/', ' ', (string) $text ) ) );
+		};
+		if ( $img->hasAttribute( 'title' ) ) {
+			$title = $normalise( $img->getAttribute( 'title' ) );
+			if ( '' !== $title && $title === $norm_alt ) {
+				return 'title';
+			}
+		}
+		// The enclosing link's text, with THIS image's own
+		// alt contribution removed (visible_text() counts a
+		// contained image's alt as part of the link's text,
+		// which would make every linked image "repeat" its
+		// link). The corresponding image in a deep clone is
+		// removed by document-order index, then the clone is
+		// measured.
+		$node = $img->parentNode;
+		while ( $node && XML_ELEMENT_NODE === $node->nodeType ) {
+			if ( 'a' === strtolower( $node->tagName ) && $node->hasAttribute( 'href' ) ) {
+				$index = 0;
+				foreach ( $node->getElementsByTagName( 'img' ) as $i => $peer ) {
+					if ( $peer === $img ) {
+						$index = $i;
+						break;
+					}
+				}
+				$clone = $node->cloneNode( true );
+				$peers = $clone->getElementsByTagName( 'img' );
+				if ( $peers->length > $index ) {
+					$target = $peers->item( $index );
+					$target->parentNode->removeChild( $target );
+				}
+				$text = $normalise( $this->visible_text( $clone ) );
+				if ( '' !== $text && $text === $norm_alt ) {
+					return 'link';
+				}
+				break;
+			}
+			$node = $node->parentNode;
+		}
+		$node = $img->parentNode;
+		while ( $node && XML_ELEMENT_NODE === $node->nodeType ) {
+			if ( 'figure' === strtolower( $node->tagName ) ) {
+				foreach ( $node->getElementsByTagName( 'figcaption' ) as $caption ) {
+					$text = $normalise( $this->visible_text( $caption ) );
+					if ( '' !== $text && $text === $norm_alt ) {
+						return 'caption';
+					}
+					break;
+				}
+				break;
+			}
+			$node = $node->parentNode;
+		}
+		return '';
 	}
 
 	/**
@@ -589,20 +821,37 @@ class EqualFix_Audit {
 	}
 
 	/**
-	 * Whether an alt text looks like placeholder gibberish or
+	 * Whether an alt text looks like placeholder text or
 	 * keyword stuffing rather than a description (2026-11-15
-	 * batch, P2). Deliberately conservative — the same discipline
-	 * as the filename check: a plausible sentence is never
-	 * flagged. Signals, any one of which is enough:
+	 * batch, P2; lexical-only since 1.24.0, ET-048). The test
+	 * is deliberately lexical: it judges the alt against word
+	 * lists, never against the SHAPE of its letters. The
+	 * earlier structural family (a word with no vowel, or a
+	 * keyboard-row walk, counted as gibberish) was removed in
+	 * 1.24.0: it was byte-based and English-shaped, so real
+	 * alt text in Cyrillic, Greek, Arabic, Hebrew or CJK
+	 * scripts was flagged as placeholder typing on ordinary
+	 * non-English sites. Neither competitor engine attempts
+	 * structural gibberish detection either (competitor code
+	 * study, 2026-12-04); both judge junk alt lexically, as
+	 * this function now does. Signals, any one of which is
+	 * enough:
 	 *
-	 * - Two or more words in the alt are gibberish-shaped: no
-	 *   vowel at all, or a keyboard walk (the whole word is one
-	 *   contiguous run from a keyboard row, either direction).
-	 *   One such word alone is not flagged — a name, a loanword,
-	 *   or a photo of a qwerty keyboard can look odd in
-	 *   isolation; two is a pattern.
-	 * - Keyword stuffing: the same content word (3+ letters, not
-	 *   a stopword) appears 3+ times in an alt of 5+ words.
+	 * - Keyword stuffing: the same content word (3+ letters,
+	 *   not a stopword) appears 3+ times in an alt of 5+
+	 *   words. This signal is unchanged from the shipped
+	 *   test, byte for byte.
+	 * - The whole alt is a single generic word ("image",
+	 *   "photo", "logo", ...): a word that names the medium,
+	 *   never what the image shows. Equality only, never a
+	 *   substring test: "Company logo" is a description and
+	 *   stays clean; "logo" alone is not.
+	 *
+	 * Accepted loss, stated plainly: English keyboard mash
+	 * ("asdf qwer zxcv") is no longer flagged. It was the
+	 * structural family's only true-positive class, it is
+	 * rare next to the non-English false-positive class the
+	 * family produced, and no competitor flags it either.
 	 *
 	 * @param string $alt Alt text (trimmed, non-empty).
 	 * @return bool
@@ -611,33 +860,6 @@ class EqualFix_Audit {
 		$words = preg_split( '/\s+/', strtolower( trim( $alt ) ) );
 		if ( ! $words ) {
 			return false;
-		}
-		$rows     = array( 'qwertyuiop', 'asdfghjkl', 'zxcvbnm', 'poiuytrewq', 'lkjhgfdsa', 'mnbvcxz' );
-		$gibberish = 0;
-		foreach ( $words as $word ) {
-			$word = trim( $word, " \t\n\r\0\x0B.,;:!?\"'()[]{}" );
-			if ( strlen( $word ) < 4 || 1 === preg_match( '/\d/', $word ) ) {
-				continue;
-			}
-			// No vowel at all: not a pronounceable word in English.
-			if ( 1 !== preg_match( '/[aeiouy]/', $word ) ) {
-				$gibberish++;
-				continue;
-			}
-			// A keyboard walk: the whole word is one contiguous run
-			// from a keyboard row (either direction — the reversed
-			// rows are in $rows). Real words almost never are; one
-			// hit alone never flags (a photo of a "qwerty keyboard"
-			// stays clean) — the caller requires two.
-			foreach ( $rows as $row ) {
-				if ( false !== strpos( $row, $word ) ) {
-					$gibberish++;
-					break;
-				}
-			}
-		}
-		if ( $gibberish >= 2 ) {
-			return true;
 		}
 		if ( count( $words ) >= 5 ) {
 			$stopwords = array( 'the' => 1, 'and' => 1, 'for' => 1, 'with' => 1, 'from' => 1, 'your' => 1, 'you' => 1, 'are' => 1, 'was' => 1, 'this' => 1, 'that' => 1, 'our' => 1, 'its' => 1, 'all' => 1 );
@@ -653,7 +875,14 @@ class EqualFix_Audit {
 				}
 			}
 		}
-		return false;
+		// Whole-alt generic word (1.24.0): the normalised alt
+		// is exactly one word from the generic list (the
+		// EDAC list, per the competitor study). Equality
+		// only: an alt that merely CONTAINS one of these
+		// words ("Company logo") is a description.
+		$generic = array( 'image', 'graphic', 'photo', 'photograph', 'picture', 'drawing', 'painting', 'artwork', 'logo', 'button', 'arrow', 'spacer', 'blank', 'chart', 'table', 'diagram', 'graph' );
+		$whole   = strtolower( trim( preg_replace( '/\s+/', ' ', $alt ) ) );
+		return in_array( $whole, $generic, true );
 	}
 
 	/**
@@ -1682,8 +1911,24 @@ class EqualFix_Audit {
 	 * tabindex is out of the tab order entirely, so the tabbing
 	 * harm this check describes cannot occur for it either
 	 * (T1.5 F-4).
+	 *
+	 * Reporting unit (1.24.0, ET-052): the CONTAINER, not the
+	 * element. The defect lives on the aria-hidden container —
+	 * one template component (a mobile menu, a modal shell)
+	 * repeated on every page produced 825 findings on a real
+	 * site, 33 per page, all of them one thing to fix. Accused
+	 * elements are grouped by their outermost aria-hidden
+	 * ancestor and each container yields ONE finding carrying
+	 * a 'count' of the elements inside it. The per-element
+	 * accusation tests above are unchanged; only the
+	 * reporting changed. Grouping is keyed by the container's
+	 * node path: DOM wrapper object identity is NOT stable
+	 * across a union XPath traversal (the same node can arrive
+	 * as two different PHP objects), so object ids must never
+	 * be used as the key.
 	 */
 	private function check_aria_hidden_focus( $dom, $xpath, $url, &$findings ) {
+		$groups = array(); // Container node path => array( 'node' => DOMElement, 'count' => int ), in first-accusation order.
 		$nodes = $xpath->query( '//a[@href] | //button | //input[@type!="hidden"] | //select | //textarea | //*[@tabindex] | //*[@role="button" or @role="link"]' );
 		foreach ( $nodes as $el ) {
 			$tag = strtolower( $el->tagName );
@@ -1721,23 +1966,51 @@ class EqualFix_Audit {
 			if ( ! $interactive ) {
 				continue;
 			}
-			$node   = $el;
-			$hidden = false;
+			// Walk the FULL ancestor chain and keep the
+			// OUTERMOST aria-hidden="true" node as the
+			// container: nested aria-hidden containers are
+			// one defect (the outermost attribute is what
+			// hides the subtree), so they collapse into the
+			// outer group.
+			$node      = $el;
+			$container = null;
 			while ( $node && XML_ELEMENT_NODE === $node->nodeType ) {
 				if ( 'true' === strtolower( trim( $node->getAttribute( 'aria-hidden' ) ) ) ) {
-					$hidden = true;
-					break;
+					$container = $node;
 				}
 				$node = $node->parentNode;
 			}
-			if ( $hidden ) {
-				$findings[] = $this->finding(
-					self::CAT_REVIEW, 'serious', '4.1.2',
-					'Interactive element is hidden from assistive technology but can still be focused',
-					'This control sits inside aria-hidden="true", so screen readers never announce it — but keyboard users can still tab to it and land on a control they cannot identify. Remove the aria-hidden from the container, or remove the control from the tab order as well.',
-					$url, $dom->saveHTML( $el )
-				);
+			if ( null !== $container ) {
+				$path = $container->getNodePath();
+				if ( ! isset( $groups[ $path ] ) ) {
+					$groups[ $path ] = array( 'node' => $container, 'count' => 0 );
+				}
+				$groups[ $path ]['count']++;
 			}
+		}
+		foreach ( $groups as $group ) {
+			// The snippet is the container's start tag, so
+			// the finding identifies the thing to fix and
+			// the dismissal fingerprint is stable across
+			// runs while the container is unchanged.
+			$clone   = $group['node']->cloneNode( false );
+			$snippet = $dom->saveHTML( $clone );
+			if ( 1 === preg_match( '#^(<[^>]+>).*</\w+>$#s', $snippet, $m ) ) {
+				$snippet = $m[1];
+			}
+			$finding = $this->finding(
+				self::CAT_REVIEW, 'moderate', '4.1.2',
+				'Interactive element is hidden from assistive technology but can still be focused',
+				'This control sits inside aria-hidden="true", so screen readers never announce it — but keyboard users can still tab to it and land on a control they cannot identify. Remove the aria-hidden from the container, or remove the control from the tab order as well.',
+				$url, $snippet
+			);
+			// Additive key (1.24.0): how many accused
+			// elements this one finding stands for. The
+			// stored occurrence total counts the finding
+			// once; surfaces that want the element count
+			// read this key.
+			$finding['count'] = $group['count'];
+			$findings[] = $finding;
 		}
 	}
 

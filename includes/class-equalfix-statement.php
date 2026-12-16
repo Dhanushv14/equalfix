@@ -108,6 +108,16 @@ class EqualFix_Statement {
 			// in-progress case above.
 			return array( 'ok' => false, 'message' => __( 'Your latest audit could not read any of your pages, so nothing was scanned — there is no audit to write the statement from. Fix what stopped the audit (the Overview shows the error), run it again, and then generate the statement.', 'equalfix' ) );
 		}
+		if ( ! empty( $audit['wall'] ) ) {
+			// A wall audit (1.24.0, ET-045): the site showed
+			// the checker one repeated holding page, so the
+			// run never read the real site. Unlike the client
+			// report (which becomes a labelled "Scan limited"
+			// document), the statement keeps a hard refusal:
+			// a published statement must never rest on a scan
+			// that did not happen.
+			return array( 'ok' => false, 'message' => __( 'Your latest audit only saw the same page repeated, because the site was showing a holding page (such as a coming soon page), so there is no full audit to write the statement from. Run the audit again when the site shows its real pages, and then generate the statement.', 'equalfix' ) );
+		}
 		$status = self::status();
 		if ( $status['exists'] ) {
 			return array( 'ok' => false, 'message' => __( 'Your statement draft already exists — use Refresh to rebuild it from the latest audit, or edit the draft directly.', 'equalfix' ) );
@@ -175,6 +185,12 @@ class EqualFix_Statement {
 			// being rebuilt from a run that read nothing.
 			return array( 'ok' => false, 'message' => __( 'Your latest audit could not read any of your pages, so nothing was scanned — the statement keeps its previous text. Fix what stopped the audit (the Overview shows the error), run it again, and then refresh.', 'equalfix' ) );
 		}
+		if ( ! empty( $audit['wall'] ) ) {
+			// Wall audit — see generate() (ET-045). The
+			// existing statement stays as it is rather than
+			// being rebuilt from a scan of a holding page.
+			return array( 'ok' => false, 'message' => __( 'Your latest audit only saw the same page repeated, because the site was showing a holding page (such as a coming soon page), so there is no full audit to refresh the statement from — the statement keeps its previous text. Run the audit again when the site shows its real pages, and then refresh.', 'equalfix' ) );
+		}
 		$rec                 = self::record();
 		$rec['source_total'] = (int) $audit['total'];
 		$rec['source_time']  = isset( $audit['time'] ) ? (string) $audit['time'] : '';
@@ -236,6 +252,41 @@ class EqualFix_Statement {
 			'headings' => array( __( 'heading-order problems', 'equalfix' ), 0 ),
 			'other'    => array( __( 'other issues', 'equalfix' ), 0 ),
 		);
+		if ( class_exists( 'EqualFix_Settings' ) && method_exists( 'EqualFix_Settings', 'type_stats' ) ) {
+			// Problem counts from the type totals (1.24.0):
+			// the same table the report reads, so the
+			// statement's group counts are in the headline
+			// unit and sum to its headline figure. (The
+			// buckets are the statement's plain-language
+			// ones: image problems read as "images with no
+			// description" here, as they did when the
+			// counts came from title matching.)
+			$stats           = EqualFix_Settings::type_stats( $audit );
+			$groups['alt'][1]      = isset( $stats['images'] ) ? (int) $stats['images']['problems'] : 0;
+			$groups['label'][1]    = isset( $stats['labels'] ) ? (int) $stats['labels']['problems'] : 0;
+			$groups['name'][1]     = isset( $stats['names'] ) ? (int) $stats['names']['problems'] : 0;
+			$groups['headings'][1] = isset( $stats['headings'] ) ? (int) $stats['headings']['problems'] : 0;
+			$other = 0;
+			foreach ( $stats as $slug => $row ) {
+				if ( is_array( $row ) && ! in_array( $slug, array( 'images', 'labels', 'names', 'headings' ), true ) ) {
+					$other += (int) $row['problems'];
+				}
+			}
+			$groups['other'][1] = $other;
+			$out = array();
+			foreach ( $groups as $g ) {
+				if ( $g[1] > 0 ) {
+					$out[] = array( 'label' => $g[0], 'count' => $g[1] );
+				}
+			}
+			usort(
+				$out,
+				function ( $a, $b ) {
+					return $b['count'] <=> $a['count'];
+				}
+			);
+			return $out;
+		}
 		foreach ( (array) $audit['findings'] as $finding ) {
 			$title = isset( $finding['title'] ) ? (string) $finding['title'] : '';
 			if ( false !== stripos( $title, 'alt text' ) ) {
@@ -283,6 +334,13 @@ class EqualFix_Statement {
 		// model is the count every other surface uses.
 		if ( class_exists( 'EqualFix_Settings' ) && method_exists( 'EqualFix_Settings', 'coverage_counts' ) ) {
 			$counts = EqualFix_Settings::coverage_counts( $audit );
+			// Problem units (1.24.0): the statement's other
+			// figures are distinct problems, so the fixed
+			// figure is the model's distinct fixed count,
+			// not its occurrence-level 'fixed'.
+			if ( isset( $counts['d_fixed'] ) ) {
+				return (int) $counts['d_fixed'];
+			}
 			return isset( $counts['fixed'] ) ? (int) $counts['fixed'] : 0;
 		}
 		return 0;
@@ -342,7 +400,21 @@ class EqualFix_Statement {
 		$pages      = isset( $audit['pages_scanned'] ) ? (int) $audit['pages_scanned'] : 0;
 		$groups     = self::plain_groups( $audit );
 		$fixed_now  = self::fixed_now_count( $audit );
-		$remaining  = max( 0, $total - $fixed_now );
+		// Problem units (1.24.0): the statement's figures
+		// are distinct problems with the tier split, the
+		// same numbers the Overview and the report print.
+		// $total (the occurrence count) is no longer quoted
+		// as "issues" here; it only decides, with the
+		// problem count, which wording branch applies.
+		if ( class_exists( 'EqualFix_Settings' ) && method_exists( 'EqualFix_Settings', 'problem_tier_counts' ) ) {
+			$tier     = EqualFix_Settings::problem_tier_counts( $audit );
+			$problems = (int) $tier['problems'];
+			$warnings = (int) $tier['warning'];
+		} else {
+			$problems = $total;
+			$warnings = 0;
+		}
+		$remaining  = max( 0, $problems - $fixed_now );
 
 		$out   = array();
 		$out[] = '<h2>' . esc_html( sprintf( __( 'Accessibility statement for %s', 'equalfix' ), $site_name ) ) . '</h2>';
@@ -356,13 +428,30 @@ class EqualFix_Statement {
 			// still never produce the "found no issues"
 			// wording for a run that read nothing.
 			$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit, but it could not read any of the site’s public pages, so nothing was scanned and no conclusion can be drawn from it. We are fixing what stopped the audit and will run it again.', 'equalfix' ), $audit_date ) ) . '</p>';
-		} elseif ( $total > 0 ) {
-			$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit of %2$d public pages. It found %3$d issues:', 'equalfix' ), $audit_date, $pages, $total ) ) . '</p>';
+		} elseif ( ! empty( $audit['wall'] ) ) {
+			// Defence in depth (1.24.0, ET-045): the same
+			// mirror for a wall record — generate() and
+			// refresh() refuse it, and a direct caller must
+			// still never turn a holding-page scan into a
+			// found/no-issues claim.
+			$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit, but the site showed the checker the same page again and again, so the audit could not read the site’s real pages and no conclusion can be drawn from it. We will run the audit again when the site shows its real pages.', 'equalfix' ), $audit_date ) ) . '</p>';
+		} elseif ( $problems > 0 ) {
+			if ( $warnings > 0 ) {
+				$warning_phrase = sprintf( _n( '%d warning to review', '%d warnings to review', $warnings, 'equalfix' ), $warnings );
+				$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit of %2$d public pages. It found %3$d problems: %4$d to fix and %5$s:', 'equalfix' ), $audit_date, $pages, $problems, $problems - $warnings, $warning_phrase ) ) . '</p>';
+			} else {
+				$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit of %2$d public pages. It found %3$d problems:', 'equalfix' ), $audit_date, $pages, $problems ) ) . '</p>';
+			}
 			$items = '';
 			foreach ( $groups as $g ) {
 				$items .= '<li>' . esc_html( sprintf( _n( '%1$d × %2$s', '%1$d × %2$s', $g['count'], 'equalfix' ), $g['count'], $g['label'] ) ) . '</li>';
 			}
 			$out[] = '<ul>' . $items . '</ul>';
+		} elseif ( $total > 0 ) {
+			// The check found problems and every one was
+			// dismissed on review: never the "found no
+			// issues" wording over a non-empty check.
+			$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit of %2$d public pages. Every problem it found has been reviewed.', 'equalfix' ), $audit_date, $pages ) ) . '</p>';
 		} else {
 			$out[] = '<p>' . esc_html( sprintf( __( 'On %1$s we ran an automated accessibility audit of %2$d public pages, and it found no issues in the areas it covers.', 'equalfix' ), $audit_date, $pages ) ) . '</p>';
 		}
@@ -370,9 +459,9 @@ class EqualFix_Statement {
 
 		$out[] = '<h3>' . esc_html__( 'What we are doing about it', 'equalfix' ) . '</h3>';
 		if ( $fixed_now > 0 ) {
-			$out[] = '<p>' . esc_html( sprintf( _n( '%d of those issues is already being fixed automatically, every time a page loads.', '%d of those issues are already being fixed automatically, every time a page loads.', $fixed_now, 'equalfix' ), $fixed_now ) ) . '</p>';
+			$out[] = '<p>' . esc_html( sprintf( _n( '%d of those problems is already being fixed automatically, every time a page loads.', '%d of those problems are already being fixed automatically, every time a page loads.', $fixed_now, 'equalfix' ), $fixed_now ) ) . '</p>';
 		}
-		if ( $remaining > 0 && $total > 0 ) {
+		if ( $remaining > 0 && $problems > 0 ) {
 			$top = array_slice( $groups, 0, 2 );
 			$names = array();
 			foreach ( $top as $g ) {

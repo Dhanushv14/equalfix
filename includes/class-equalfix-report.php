@@ -161,18 +161,24 @@ class EqualFix_Report {
 	public static function availability() {
 		$audit = get_option( 'equalfix_audit_results', null );
 		if ( ! is_array( $audit ) || ! isset( $audit['findings'] ) || ! is_array( $audit['findings'] ) ) {
-			return array( 'available' => false, 'reason' => 'none' );
+			return array( 'available' => false, 'reason' => 'none', 'wall' => false );
 		}
 		// Only an explicit complete=false marks a run in
 		// flight; a record with no 'complete' key predates the
 		// marker and only ever stored finished runs.
 		if ( isset( $audit['complete'] ) && empty( $audit['complete'] ) ) {
-			return array( 'available' => false, 'reason' => 'incomplete' );
+			return array( 'available' => false, 'reason' => 'incomplete', 'wall' => false );
 		}
 		if ( self::audit_failed( $audit ) ) {
-			return array( 'available' => false, 'reason' => 'failed' );
+			return array( 'available' => false, 'reason' => 'failed', 'wall' => false );
 		}
-		return array( 'available' => true, 'reason' => '' );
+		// A wall audit (the site showed the checker one
+		// repeated holding page) stays downloadable, but as a
+		// labelled "Scan limited" document (1.24.0, ET-045),
+		// and the download handler exempts it from the free
+		// monthly counter. The marker applies to any stored
+		// record that carries it, old or new.
+		return array( 'available' => true, 'reason' => '', 'wall' => ! empty( $audit['wall'] ) );
 	}
 
 	/**
@@ -207,11 +213,16 @@ class EqualFix_Report {
 			'time'          => isset( $audit['time'] ) ? (string) $audit['time'] : '',
 			'findings'      => $audit['findings'],
 			// The audit stores at most 300 findings; 'total'
-			// is the true count and the one the overview must
-			// headline.
+			// is the true OCCURRENCE count of the run. Since
+			// 1.24.0 it is a labelled secondary figure in
+			// this report, never the headline: the headline
+			// is the distinct problem count (see build_pdf).
 			'total'         => isset( $audit['total'] ) ? (int) $audit['total'] : count( $audit['findings'] ),
 			'pages_scanned' => isset( $audit['pages_scanned'] ) ? (int) $audit['pages_scanned'] : 0,
 			'checks'        => isset( $audit['checks'] ) && is_array( $audit['checks'] ) ? $audit['checks'] : array(),
+			// The repeated-page marker (ET-045): carried
+			// through so the builder can label the document.
+			'wall'          => isset( $audit['wall'] ) ? $audit['wall'] : null,
 		);
 	}
 
@@ -353,6 +364,9 @@ class EqualFix_Report {
 				'Duplicate alt text'                                             => 'images',
 				'Alt text looks like placeholder text or keyword stuffing'       => 'images',
 				'Alt text is very long'                                          => 'images',
+				'Alt text repeats the image title'                               => 'images',
+				'Alt text repeats the link text'                                 => 'images',
+				'Alt text repeats the figure caption'                            => 'images',
 				'Decorative image missing empty alt text'                        => 'images',
 				'Image missing alt text'                                         => 'images',
 				'Link text is generic'                                           => 'names',
@@ -667,19 +681,90 @@ class EqualFix_Report {
 		$fixed        = $partition['fixed'];
 		$remaining    = $partition['remaining'];
 		$grouped      = self::group_findings( $findings );
-		$counts       = self::type_counts( $audit, $grouped );
 		$catalogue    = EqualFix_Audit::check_catalogue();
-		$ranked       = self::ranked_counts( $counts, $catalogue );
-		$colors       = self::series_colors( array_keys( $counts ) );
-		$total        = (int) $audit['total'];
-		// Checks passed: catalogue checks with no findings.
-		$hit = 0;
-		foreach ( $counts as $slug => $n ) {
-			if ( isset( $catalogue[ $slug ] ) && $n > 0 ) {
-				$hit++;
+		// The unified counting model (1.24.0, item 1): the
+		// headline everywhere is the DISTINCT problem count.
+		// The per-type figures come from the finish-time
+		// type totals (type_stats), the single source both
+		// tables below read; the stored 'total' is the
+		// OCCURRENCE count and survives only as labelled
+		// secondary figures (the progress line's stored/total
+		// wording, and the one labelled line under the stat
+		// cards). Up to 1.23.0 this builder headlined the
+		// occurrence total while the Overview headlined
+		// problems, so the same scan printed two different
+		// "totals" (ET-049), and its two tables read two
+		// different sources and contradicted each other
+		// (ET-050).
+		$raw    = get_option( 'equalfix_audit_results', null );
+		$stats  = array();
+		$tier   = array( 'problems' => 0, 'error' => 0, 'warning' => 0 );
+		if ( is_array( $raw ) && class_exists( 'EqualFix_Settings' ) && method_exists( 'EqualFix_Settings', 'type_stats' ) ) {
+			$stats = EqualFix_Settings::type_stats( $raw );
+			$tier  = EqualFix_Settings::problem_tier_counts( $raw );
+		}
+		$total = (int) $audit['total']; // Occurrences.
+		if ( ! empty( $stats ) ) {
+			// Summary counts in PROBLEMS, catalogue order
+			// with 'other' last (the shipped type_counts
+			// ordering behaviour, kept).
+			$by_problems = array();
+			foreach ( $stats as $slug => $row ) {
+				if ( is_array( $row ) && (int) $row['problems'] > 0 ) {
+					$by_problems[ (string) $slug ] = (int) $row['problems'];
+				}
+			}
+			$counts = array();
+			foreach ( $catalogue as $slug => $name ) {
+				if ( isset( $by_problems[ $slug ] ) ) {
+					$counts[ $slug ] = $by_problems[ $slug ];
+					unset( $by_problems[ $slug ] );
+				}
+			}
+			foreach ( $by_problems as $slug => $n ) {
+				$counts[ $slug ] = $n;
+			}
+			// Checks passed: catalogue checks that produced
+			// nothing at all. Occurrences decide: a check
+			// whose findings were all dismissed still ran
+			// and found things, so it did not pass.
+			$hit = 0;
+			foreach ( $stats as $slug => $row ) {
+				if ( isset( $catalogue[ $slug ] ) && is_array( $row ) && ( (int) $row['occurrences'] > 0 || (int) $row['problems'] > 0 ) ) {
+					$hit++;
+				}
+			}
+			$passed = count( $catalogue ) - $hit;
+		} else {
+			// The settings layer is unavailable (never in
+			// the shipped plugin, where both classes load
+			// together): fall back to the pre-1.24.0
+			// counting so the document still builds.
+			$counts         = self::type_counts( $audit, $grouped );
+			$tier['problems'] = array_sum( $counts );
+			$tier['error']    = $tier['problems'];
+			$hit = 0;
+			foreach ( $counts as $slug => $n ) {
+				if ( isset( $catalogue[ $slug ] ) && $n > 0 ) {
+					$hit++;
+				}
+			}
+			$passed = count( $catalogue ) - $hit;
+		}
+		$problems_total = (int) $tier['problems'];
+		$ranked         = self::ranked_counts( $counts, $catalogue );
+		$colors         = self::series_colors( array_keys( $counts ) );
+		$warning_slugs  = self::slug_warning_map( $findings, $stats );
+		$wall           = ! empty( $audit['wall'] );
+		// Checks that ran on at least one page (the wall
+		// document's fourth card: a run count, never a pass
+		// claim).
+		$checks_run = 0;
+		foreach ( (array) $audit['checks'] as $row ) {
+			if ( is_array( $row ) && isset( $row['slug'] ) && isset( $catalogue[ $row['slug'] ] ) && isset( $row['pages'] ) && (int) $row['pages'] > 0 ) {
+				$checks_run++;
 			}
 		}
-		$passed = count( $catalogue ) - $hit;
 
 		$check_ts = '' !== $audit['time'] ? strtotime( $audit['time'] ) : false;
 		$date     = false !== $check_ts ? date_i18n( get_option( 'date_format' ), $check_ts ) : $audit['time'];
@@ -691,15 +776,33 @@ class EqualFix_Report {
 
 		self::layout_band( $pdf, $site, $date );
 		self::layout_title( $pdf, $site, $home );
-		self::layout_stats( $pdf, $total, (int) $audit['pages_scanned'], count( $counts ), $passed, count( $catalogue ) );
+		if ( $wall ) {
+			self::layout_wall_banner( $pdf );
+		}
+		self::layout_stats( $pdf, (int) $tier['error'], (int) $audit['pages_scanned'], count( $counts ), $passed, count( $catalogue ), $wall, (int) $tier['warning'], $total, $problems_total, $checks_run );
 		if ( ! empty( $fixed ) ) {
 			self::layout_progress( $pdf, count( $fixed ), count( $findings ), $total, count( $remaining ) );
 		}
 
-		if ( $total > 0 && ! empty( $ranked ) ) {
-			self::layout_charts( $pdf, $ranked, $total, $catalogue, $colors );
+		if ( $problems_total > 0 && ! empty( $ranked ) ) {
+			self::layout_charts( $pdf, $ranked, $problems_total, $catalogue, $colors );
 			self::layout_notes( $pdf, $ranked, $colors );
-			self::layout_table( $pdf, $ranked, $total, $catalogue, $colors );
+			self::layout_table( $pdf, $ranked, $problems_total, $catalogue, $colors, $warning_slugs );
+		} elseif ( $wall ) {
+			// A wall document never prints the clean-result
+			// line: the site was not really read, so "found
+			// nothing" would be a false claim (ET-045).
+			$p = self::palette();
+			$pdf->draw_text( __( 'The check could not read the real pages of this site, so there are no findings to list. That is not the same as the site having no problems.', 'equalfix' ), EqualFix_PDF::MARGIN, $pdf->cursor() - 4, 10.5, 'F1', $p['slate'] );
+			$pdf->set_cursor( $pdf->cursor() - 30 );
+		} elseif ( $total > 0 ) {
+			// Problems were found (occurrences exist) but
+			// none stand in the headline: every one was
+			// dismissed by the owner. Never print the
+			// clean-result line over a non-empty check.
+			$p = self::palette();
+			$pdf->draw_text( __( 'Every problem this check found has been reviewed and dismissed.', 'equalfix' ), EqualFix_PDF::MARGIN, $pdf->cursor() - 4, 10.5, 'F1', $p['slate'] );
+			$pdf->set_cursor( $pdf->cursor() - 30 );
 		} else {
 			$p = self::palette();
 			$pdf->draw_text( __( 'The check found no issues in the areas it covers.', 'equalfix' ), EqualFix_PDF::MARGIN, $pdf->cursor() - 4, 10.5, 'F1', $p['slate'] );
@@ -709,10 +812,10 @@ class EqualFix_Report {
 
 		if ( 'summary' !== $variant ) {
 			if ( ! empty( $fixed ) ) {
-				self::layout_details( $pdf, self::group_findings( $fixed ), $audit, $catalogue, $colors, 'fixed' );
+				self::layout_details( $pdf, self::group_findings( $fixed ), $audit, $catalogue, $colors, $stats, 'fixed', false );
 			}
 			if ( ! empty( $remaining ) ) {
-				self::layout_details( $pdf, self::group_findings( $remaining ), $audit, $catalogue, $colors, 'open' );
+				self::layout_details( $pdf, self::group_findings( $remaining ), $audit, $catalogue, $colors, $stats, 'open', empty( $fixed ) );
 			}
 		}
 
@@ -896,16 +999,103 @@ class EqualFix_Report {
 	}
 
 	/**
-	 * The four stat cards.
+	 * Which check types are warning tier (1.24.0): a type
+	 * counts as warning tier for labelling when every
+	 * finding of that type is a warning-group finding. For
+	 * a type with no stored findings (its findings fell
+	 * outside the stored set), the fallback is the static
+	 * truth below: the types whose ONLY job groups are
+	 * warning groups (contrast; aria-hidden-focus; the
+	 * media groups). Mixed types (images, names) are never
+	 * labelled warning wholesale.
 	 *
-	 * @param EqualFix_PDF $pdf    Writer.
-	 * @param int          $total  True issue total.
-	 * @param int          $pages  Pages checked.
-	 * @param int          $types  Types with findings.
-	 * @param int          $passed Catalogue checks with no findings.
-	 * @param int          $checks Catalogue check count.
+	 * @param array $findings Stored findings.
+	 * @param array $stats    type_stats table (for the fallback's slug set).
+	 * @return array slug => bool
 	 */
-	private static function layout_stats( $pdf, $total, $pages, $types, $passed, $checks ) {
+	private static function slug_warning_map( $findings, $stats ) {
+		$map = array();
+		if ( ! class_exists( 'EqualFix_Settings' ) || ! method_exists( 'EqualFix_Settings', 'finding_group' ) ) {
+			return $map;
+		}
+		$seen = array(); // slug => array( warning seen, error seen ).
+		foreach ( (array) $findings as $f ) {
+			if ( ! is_array( $f ) ) {
+				continue;
+			}
+			$slug = self::check_slug_for_title( isset( $f['title'] ) ? $f['title'] : '' );
+			if ( ! isset( $seen[ $slug ] ) ) {
+				$seen[ $slug ] = array( false, false );
+			}
+			if ( EqualFix_Settings::is_warning_group( EqualFix_Settings::finding_group( $f ) ) ) {
+				$seen[ $slug ][0] = true;
+			} else {
+				$seen[ $slug ][1] = true;
+			}
+		}
+		foreach ( $seen as $slug => $flags ) {
+			$map[ $slug ] = $flags[0] && ! $flags[1];
+		}
+		$pure_warning = array( 'contrast' => true, 'aria_hidden_focus' => true, 'media' => true );
+		foreach ( (array) $stats as $slug => $row ) {
+			if ( ! isset( $map[ $slug ] ) && isset( $pure_warning[ $slug ] ) ) {
+				$map[ $slug ] = true;
+			}
+		}
+		return $map;
+	}
+
+	/**
+	 * The "Scan limited" banner (1.24.0, ET-045): page 1 of
+	 * a wall audit's report, naming plainly that the site
+	 * showed the checker the same page repeatedly, so the
+	 * real pages were never read. A wall document carries
+	 * this label instead of any clean-result claim.
+	 *
+	 * @param EqualFix_PDF $pdf Writer.
+	 */
+	private static function layout_wall_banner( $pdf ) {
+		$p    = self::palette();
+		$left = EqualFix_PDF::MARGIN;
+		$w    = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
+		$text = __( 'This site showed the checker the same page again and again, so the check could not see the real pages. The findings in this report come from the repeated page the site showed the checker.', 'equalfix' );
+		$lines = $pdf->wrap_text( $text, 9, $w - 24 );
+		$h     = 34 + count( $lines ) * 12;
+		$pdf->need( $h + 12 );
+		$top = $pdf->cursor();
+		$bot = $top - $h;
+		$pdf->draw_rect( $left, $bot, $w, $h, $p['bg'], $p['border'], 8 );
+		$pdf->draw_text( __( 'SCAN LIMITED', 'equalfix' ), $left + 12, $top - 18, 9, 'F2', $p['navy'] );
+		$y = $top - 33;
+		foreach ( $lines as $line ) {
+			$pdf->draw_text( $line, $left + 12, $y, 9, 'F1', $p['slate'] );
+			$y -= 12;
+		}
+		$pdf->set_cursor( $bot - 14 );
+	}
+
+	/**
+	 * The four stat cards (1.24.0: the first card is the
+	 * ERROR-TIER problem count, the headline unit; warning
+	 * problems and the occurrence total appear as labelled
+	 * lines under the cards, never as competing headlines).
+	 * In a wall ("Scan limited") document the fourth card
+	 * shows how many checks RAN: no checks-passed figure
+	 * appears anywhere in that document (ET-045).
+	 *
+	 * @param EqualFix_PDF $pdf        Writer.
+	 * @param int          $problems   Error-tier problems (headline).
+	 * @param int          $pages      Pages checked.
+	 * @param int          $types      Types with problems.
+	 * @param int          $passed     Catalogue checks with no findings.
+	 * @param int          $checks     Catalogue check count.
+	 * @param bool         $wall       Wall audit: scan-limited document.
+	 * @param int          $warnings   Warning-tier problems.
+	 * @param int          $occurrences True occurrence total of the run.
+	 * @param int          $problems_total Problems in both tiers.
+	 * @param int          $checks_run Catalogue checks that ran on a page.
+	 */
+	private static function layout_stats( $pdf, $problems, $pages, $types, $passed, $checks, $wall = false, $warnings = 0, $occurrences = 0, $problems_total = 0, $checks_run = 0 ) {
 		$p     = self::palette();
 		$left  = EqualFix_PDF::MARGIN;
 		$top   = $pdf->cursor();
@@ -913,11 +1103,16 @@ class EqualFix_Report {
 		$bot   = $top - $h;
 		$w     = 120;
 		$gap   = 8;
+		if ( $wall ) {
+			$fourth = array( (string) $checks_run, __( 'Checks run', 'equalfix' ), false, $p['navy'] );
+		} else {
+			$fourth = array( sprintf( /* translators: %1$d: checks passed, %2$d: checks in total */ __( '%1$d of %2$d', 'equalfix' ), $passed, $checks ), __( 'Checks passed', 'equalfix' ), false, $p['emerald'] );
+		}
 		$cards = array(
-			array( (string) $total, __( 'Total issues found', 'equalfix' ), true, $p['amber_lt'] ),
+			array( (string) $problems, __( 'Problems to fix', 'equalfix' ), true, $p['amber_lt'] ),
 			array( (string) $pages, __( 'Pages checked', 'equalfix' ), false, $p['navy'] ),
-			array( (string) $types, __( 'Types of issue', 'equalfix' ), false, $p['navy'] ),
-			array( sprintf( /* translators: %1$d: checks passed, %2$d: checks in total */ __( '%1$d of %2$d', 'equalfix' ), $passed, $checks ), __( 'Checks passed', 'equalfix' ), false, $p['emerald'] ),
+			array( (string) $types, __( 'Types of problem', 'equalfix' ), false, $p['navy'] ),
+			$fourth,
 		);
 		foreach ( $cards as $i => $card ) {
 			$x = $left + $i * ( $w + $gap );
@@ -935,7 +1130,19 @@ class EqualFix_Report {
 				$ly -= 9;
 			}
 		}
-		$pdf->set_cursor( $bot - 18 );
+		$cursor = $bot - 18;
+		if ( $warnings > 0 ) {
+			$pdf->draw_text( sprintf( /* translators: %d: warning-tier problems */ _n( '%d warning to review', '%d warnings to review', $warnings, 'equalfix' ), $warnings ), $left, $cursor + 4, 9, 'F1', $p['slate'] );
+			$cursor -= 13;
+		}
+		if ( ! $wall && $problems_total > 0 && $occurrences > $problems_total ) {
+			// The ONE labelled occurrence figure in the
+			// summary area: the word attached to it is
+			// "times", never "issues" or "problems".
+			$pdf->draw_text( sprintf( /* translators: %d: times the problems were found in total */ __( 'These problems were found %d times in total across the pages checked.', 'equalfix' ), $occurrences ), $left, $cursor + 4, 9, 'F1', $p['slate_soft'] );
+			$cursor -= 13;
+		}
+		$pdf->set_cursor( $cursor );
 	}
 
 	/**
@@ -1005,7 +1212,7 @@ class EqualFix_Report {
 		$bot = $top - $card_h;
 		// Bars card.
 		$pdf->draw_rect( $left, $bot, 296, $card_h, $p['white'], $p['border'], 8 );
-		$pdf->draw_text( __( 'ISSUES BY TYPE', 'equalfix' ), $left + 14, $top - 20, 8.5, 'F2', $p['navy'] );
+		$pdf->draw_text( __( 'PROBLEMS BY TYPE', 'equalfix' ), $left + 14, $top - 20, 8.5, 'F2', $p['navy'] );
 		$ry = $top - 34;
 		foreach ( $rows as $r ) {
 			list( $row, $lines, $row_h ) = $r;
@@ -1024,7 +1231,7 @@ class EqualFix_Report {
 		// Donut card.
 		$dx = $left + 304;
 		$pdf->draw_rect( $dx, $bot, 200, $card_h, $p['white'], $p['border'], 8 );
-		$pdf->draw_text( __( 'SHARE OF ISSUES', 'equalfix' ), $dx + 14, $top - 20, 8.5, 'F2', $p['navy'] );
+		$pdf->draw_text( __( 'SHARE OF PROBLEMS', 'equalfix' ), $dx + 14, $top - 20, 8.5, 'F2', $p['navy'] );
 		$cx = $dx + 56;
 		// Centred in the space below the heading (the
 		// heading zone is 31, the bottom padding 6), so the
@@ -1039,7 +1246,7 @@ class EqualFix_Report {
 			$a -= $sweep;
 		}
 		$pdf->draw_text( (string) $total, $cx, $cy + 1, 15, 'F2', $p['navy'], 'center' );
-		$pdf->draw_text( __( 'issues', 'equalfix' ), $cx, $cy - 11, 7.5, 'F1', $p['slate_soft'], 'center' );
+		$pdf->draw_text( __( 'problems', 'equalfix' ), $cx, $cy - 11, 7.5, 'F1', $p['slate_soft'], 'center' );
 		$ly = $top - 46;
 		foreach ( $legend_rows as $lr ) {
 			$ly = self::legend_lines( $pdf, $dx + 106, $ly, $lr[0], $lr[1] );
@@ -1147,7 +1354,7 @@ class EqualFix_Report {
 	 * @param array        $catalogue slug => label.
 	 * @param array        $colors    slug => hex.
 	 */
-	private static function layout_table( $pdf, $ranked, $total, $catalogue, $colors ) {
+	private static function layout_table( $pdf, $ranked, $total, $catalogue, $colors, $warning_slugs = array() ) {
 		$p    = self::palette();
 		$left = EqualFix_PDF::MARGIN;
 		$max  = $ranked[0]['count'];
@@ -1156,8 +1363,8 @@ class EqualFix_Report {
 		$pdf->set_cursor( $pdf->cursor() - 16 );
 		$header = function () use ( $pdf, $p, $left ) {
 			$y = $pdf->cursor();
-			$pdf->draw_text( __( 'TYPE OF ISSUE', 'equalfix' ), $left + 4, $y - 8, 7.3, 'F2', $p['slate_soft'] );
-			$pdf->draw_text( __( 'ISSUES', 'equalfix' ), $left + 276, $y - 8, 7.3, 'F2', $p['slate_soft'] );
+			$pdf->draw_text( __( 'TYPE OF PROBLEM', 'equalfix' ), $left + 4, $y - 8, 7.3, 'F2', $p['slate_soft'] );
+			$pdf->draw_text( __( 'PROBLEMS', 'equalfix' ), $left + 276, $y - 8, 7.3, 'F2', $p['slate_soft'] );
 			$pdf->draw_text( __( 'SHARE', 'equalfix' ), $left + 326, $y - 8, 7.3, 'F2', $p['slate_soft'] );
 			$pdf->draw_rect( $left, $y - 13, EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN, 1.3, $p['navy'] );
 			$pdf->set_cursor( $y - 20 );
@@ -1169,6 +1376,12 @@ class EqualFix_Report {
 			}
 			$top   = $pdf->cursor();
 			$label = isset( $catalogue[ $row['slug'] ] ) ? $catalogue[ $row['slug'] ] : __( 'Other issues', 'equalfix' );
+			if ( ! empty( $warning_slugs[ $row['slug'] ] ) ) {
+				// Warning-tier rows carry the word, so the
+				// table never presents a judgement call in
+				// the same register as a definite problem.
+				$label .= ' ' . __( '(warning)', 'equalfix' );
+			}
 			$ls    = $pdf->fit_size( $label, 9.3, 262 );
 			$pdf->draw_text( $label, $left + 4, $top - 12, $ls, 'F1', $p['slate'] );
 			$pdf->draw_text( (string) $row['count'], $left + 276, $top - 12, 9.3, 'F2', $p['navy'] );
@@ -1256,9 +1469,15 @@ class EqualFix_Report {
 	 * @param array        $audit     Normalised audit.
 	 * @param array        $catalogue slug => label.
 	 * @param array        $colors    slug => hex.
+	 * @param array        $stats     type_stats table (1.24.0).
 	 * @param string       $mode      'open' (default) or 'fixed'.
+	 * @param bool         $full_counts Open mode with nothing fixed:
+	 *                                  group headers quote the type
+	 *                                  totals (the same numbers as
+	 *                                  the summary table), so the
+	 *                                  two can never disagree.
 	 */
-	private static function layout_details( $pdf, $grouped, $audit, $catalogue, $colors, $mode = 'open' ) {
+	private static function layout_details( $pdf, $grouped, $audit, $catalogue, $colors, $stats = array(), $mode = 'open', $full_counts = false ) {
 		$p      = self::palette();
 		$left   = EqualFix_PDF::MARGIN;
 		$w      = EqualFix_PDF::PAGE_W - 2 * EqualFix_PDF::MARGIN;
@@ -1280,9 +1499,10 @@ class EqualFix_Report {
 		}
 		if ( ! $is_fix && $audit['total'] > count( $audit['findings'] ) ) {
 			$note = sprintf(
-				/* translators: %d: number of findings itemised in the report */
-				__( 'This section shows the first %d issues in detail. The overview above gives the full count from the check.', 'equalfix' ),
-				count( $audit['findings'] )
+				/* translators: %1$d: findings itemised in this section, %2$d: occurrences the check found in total */
+				__( 'This section lists the first %1$d issues in detail; the type totals above count all %2$d occurrences.', 'equalfix' ),
+				count( $audit['findings'] ),
+				(int) $audit['total']
 			);
 			foreach ( $pdf->wrap_text( $note, 9, $w ) as $line ) {
 				$pdf->draw_text( $line, $left, $pdf->cursor(), 9, 'F1', $p['slate'] );
@@ -1291,17 +1511,34 @@ class EqualFix_Report {
 			$pdf->set_cursor( $pdf->cursor() - 6 );
 		}
 
-		$draw_group_header = function ( $slug, $n ) use ( $pdf, $p, $left, $w, $catalogue, $colors, $is_fix ) {
+		$warning_slugs = self::slug_warning_map( $audit['findings'], $stats );
+		$draw_group_header = function ( $slug, $n, $occ = null ) use ( $pdf, $p, $left, $w, $catalogue, $colors, $is_fix, $full_counts, $warning_slugs ) {
 			$top = $pdf->cursor();
 			$pdf->draw_rect( $left, $top - 25, $w, 25, $p['bg'], $p['border'], 5 );
 			$pdf->draw_circle( $left + 13, $top - 12.5, 3.5, $is_fix ? $p['emerald'] : $colors[ $slug ] );
 			$label = isset( $catalogue[ $slug ] ) ? $catalogue[ $slug ] : __( 'Other issues', 'equalfix' );
+			if ( ! $is_fix && ! empty( $warning_slugs[ $slug ] ) ) {
+				$label .= ' ' . __( '(warning)', 'equalfix' );
+			}
 			$ls    = $pdf->fit_size( $label, 10.5, 380 );
 			$pdf->draw_text( $label, $left + 24, $top - 16.5, $ls, 'F2', $p['navy'] );
-			$chip_text = sprintf( /* translators: %d: number of issues */ _n( '%d issue', '%d issues', $n, 'equalfix' ), $n );
+			// The chip counts PROBLEMS in full-counts mode
+			// (the same figure as the summary table's row
+			// for this type) and section findings otherwise;
+			// in full-counts mode a differing occurrence
+			// figure stands labelled at the right, before
+			// the chip, so both numbers are present and
+			// neither impersonates the other (ET-050).
+			$chip_text = $full_counts
+				? sprintf( /* translators: %d: number of problems */ _n( '%d problem', '%d problems', $n, 'equalfix' ), $n )
+				: sprintf( /* translators: %d: number of issues */ _n( '%d issue', '%d issues', $n, 'equalfix' ), $n );
 			$chip_w    = $pdf->text_width( $chip_text, 8 ) + 16;
 			$pdf->draw_rect( $left + $w - $chip_w - 6, $top - 20.5, $chip_w, 15, $is_fix ? $p['emerald'] : $p['navy'], null, 7 );
 			$pdf->draw_text( $chip_text, $left + $w - $chip_w - 6 + $chip_w / 2, $top - 15.8, 8, 'F2', $is_fix ? $p['white'] : $p['amber_lt'], 'center' );
+			if ( null !== $occ && (int) $occ !== (int) $n ) {
+				$occ_text = sprintf( /* translators: %d: times found */ __( 'found %d times', 'equalfix' ), (int) $occ );
+				$pdf->draw_text( $occ_text, $left + $w - $chip_w - 14, $top - 15.8, 8, 'F1', $p['slate_soft'], 'right' );
+			}
 			$pdf->set_cursor( $top - 31 );
 		};
 
@@ -1312,10 +1549,11 @@ class EqualFix_Report {
 			$entries = array();
 			$index   = array();
 			$n       = 0;
+			$section_findings = array();
 			foreach ( $pages as $url => $items ) {
-				$page_label = class_exists( 'EqualFix_Settings' ) ? EqualFix_Settings::page_title_label( $url ) : $url;
 				foreach ( $items as $f ) {
 					$n++;
+					$section_findings[] = $f;
 					$title = self::plain( isset( $f['title'] ) ? $f['title'] : '' );
 					$expl  = ! empty( $f['explanation'] ) ? self::plain( $f['explanation'] ) : '';
 					$key   = $title . "\n" . $expl;
@@ -1331,14 +1569,41 @@ class EqualFix_Report {
 					}
 					$e = $index[ $key ];
 					$entries[ $e ]['count']++;
-					if ( ! isset( $entries[ $e ]['pages'][ $page_label ] ) ) {
-						$entries[ $e ]['pages'][ $page_label ] = 0;
+					// A finding carrying a 'pages' array (the
+					// site-level skip-link finding, 1.24.0)
+					// stands for every page in it: each one
+					// gets a tag, counted once for this entry;
+					// the entry's own count stays 1 for the
+					// record, exactly as the coverage model
+					// counts it.
+					$entry_urls = array( $url );
+					if ( ! empty( $f['pages'] ) && is_array( $f['pages'] ) ) {
+						$entry_urls = $f['pages'];
 					}
-					$entries[ $e ]['pages'][ $page_label ]++;
+					foreach ( $entry_urls as $entry_url ) {
+						$page_label = class_exists( 'EqualFix_Settings' ) ? EqualFix_Settings::page_title_label( (string) $entry_url ) : (string) $entry_url;
+						if ( ! isset( $entries[ $e ]['pages'][ $page_label ] ) ) {
+							$entries[ $e ]['pages'][ $page_label ] = 0;
+						}
+						$entries[ $e ]['pages'][ $page_label ]++;
+					}
 				}
 			}
 			if ( empty( $entries ) ) {
 				continue;
+			}
+			// Header figures (1.24.0): in full-counts mode
+			// the header quotes the type totals, the same
+			// numbers as the summary table; otherwise it
+			// counts this section's own findings as
+			// problems, with the same identity the coverage
+			// model uses.
+			if ( $full_counts && isset( $stats[ $slug ] ) && is_array( $stats[ $slug ] ) ) {
+				$header_n   = (int) $stats[ $slug ]['problems'];
+				$header_occ = (int) $stats[ $slug ]['occurrences'];
+			} else {
+				$header_n   = ( class_exists( 'EqualFix_Settings' ) && method_exists( 'EqualFix_Settings', 'count_problems' ) ) ? EqualFix_Settings::count_problems( $section_findings ) : $n;
+				$header_occ = null;
 			}
 			// Entries: count descending, ties by first
 			// appearance.
@@ -1392,11 +1657,11 @@ class EqualFix_Report {
 			}
 			// Keep the group header with its first entry.
 			$pdf->need( 31 + $measured[0][6] );
-			$draw_group_header( $slug, $n );
+			$draw_group_header( $slug, $header_n, $header_occ );
 			foreach ( $measured as $mi => $m ) {
 				list( $e, $pill_text, $pill_w, $title_lines, $expl_lines, $tags, $h ) = $m;
 				if ( $mi > 0 && $pdf->need( $h ) ) {
-					$draw_group_header( $slug, $n );
+					$draw_group_header( $slug, $header_n, $header_occ );
 				}
 				$top = $pdf->cursor();
 				$ty  = $top - 11;

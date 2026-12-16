@@ -75,6 +75,36 @@ class EqualFix_Settings {
 	private $audit_stale = false;
 
 	/**
+	 * CAS fencing (1.25.0, ET-044): the MD5 of the audit
+	 * record's stored bytes as they were when THIS request
+	 * took ownership of the run — read from the same raw
+	 * bytes the step's state was loaded from, so the anchor
+	 * and the state can never describe different records.
+	 * Every progress save and the finish write are
+	 * compare-and-swap writes against this anchor: the
+	 * UPDATE lands only while the stored bytes still hash
+	 * to it, and each landed save re-anchors on the bytes
+	 * it wrote. A save whose anchor no longer matches has
+	 * lost the fence — another writer owns the run now —
+	 * and the step stops silently instead of overwriting.
+	 * Null means the anchor saw NO stored row (the first
+	 * save then uses insert semantics and fails if a row
+	 * appeared in between).
+	 *
+	 * @var string|null
+	 */
+	private $cas_anchor = null;
+
+	/**
+	 * Whether a CAS anchor has been taken in this request.
+	 * Writes made with no anchor in force (outside a
+	 * stepped run) keep the plain update_option() path.
+	 *
+	 * @var bool
+	 */
+	private $cas_anchor_set = false;
+
+	/**
 	 * Settings option name.
 	 */
 	const OPTION = 'equalfix_settings';
@@ -365,7 +395,17 @@ class EqualFix_Settings {
 		if ( $id ) {
 			$title = get_the_title( $id );
 			if ( is_string( $title ) && '' !== trim( $title ) ) {
-				return $title;
+				// Decode entities before the label is printed
+				// (1.24.0, ET-051): post titles carry numeric
+				// entities for typographic characters, and
+				// every caller prints this through an esc_html
+				// context, so an undecoded title surfaced in
+				// the client report as the raw entity text
+				// ("Ella&#8217;s unstoppable journey"). Only
+				// the title is decoded; the page_label()
+				// fallback below is a URL path, not text, and
+				// stays exactly as it was.
+				return html_entity_decode( $title, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
 			}
 		}
 		return self::page_label( $url );
@@ -527,6 +567,16 @@ class EqualFix_Settings {
 			'not_applicable'  => __( 'This element doesn’t need it', 'equalfix' ),
 			'fixed_elsewhere' => __( 'I fixed it another way (theme, builder, or content)', 'equalfix' ),
 			'accepted'        => __( 'I’ve reviewed it — it’s fine as it is', 'equalfix' ),
+			// Named false-positive dismissal (1.24.0, item 6):
+			// "the checker is wrong about this element" is a
+			// different fact from "I reviewed it and it is fine
+			// as it is", and it is the primary feedback signal
+			// for check accuracy (EDAC offers the same named
+			// reason; the competitor study confirmed the gap).
+			// New slug, appended: existing records are
+			// untouched, and the reason UI loops this list, so
+			// no other code changes.
+			'false_positive'  => __( 'This finding is a false positive', 'equalfix' ),
 			'other'           => __( 'Something else', 'equalfix' ),
 		);
 	}
@@ -684,7 +734,7 @@ class EqualFix_Settings {
 	 * IDs, interactive elements, …) stay in "Still to do" —
 	 * they are real tasks, just manual ones.
 	 */
-	const REVIEW_GROUPS = array( 'contrast', 'aria-hidden-focus', 'link-generic', 'media-video', 'media-audio', 'media-embed' );
+	const REVIEW_GROUPS = array( 'contrast', 'aria-hidden-focus', 'link-generic', 'media-video', 'media-audio', 'media-embed', 'alt-duplicate', 'alt-junk', 'alt-overlong', 'alt-repeat' );
 
 	/**
 	 * Total rules across all four manual stores. Store
@@ -2826,7 +2876,17 @@ class EqualFix_Settings {
 		}
 		$pro        = self::pro_state();
 		$pro_active = ! empty( $pro['licence_active'] );
-		if ( ! $pro_active ) {
+		// Scan-limited exemption (1.24.0, ET-045): a report
+		// built from a wall audit is a "Scan limited"
+		// document — the site was never really read — so it
+		// does not eat one of the month's five free reports:
+		// neither the cap refusal below nor the served-count
+		// further down applies to it. (Skipping only the
+		// count while keeping the refusal would make the
+		// exemption meaningless exactly when the month's
+		// reports are used up, which is when it matters.)
+		$wall_limited = ! empty( $avail['wall'] );
+		if ( ! $pro_active && ! $wall_limited ) {
 			// Persist the month rollover on every request, so
 			// a stale month never lingers once anyone asks.
 			$state = EqualFix_Report::download_state( true );
@@ -2855,7 +2915,7 @@ class EqualFix_Settings {
 		if ( ! is_string( $pdf ) || '' === $pdf ) {
 			$this->redirect_error( 'overview', __( 'The report could not be built. Run a check and try again.', 'equalfix' ) );
 		}
-		if ( ! $pro_active ) {
+		if ( ! $pro_active && ! $wall_limited ) {
 			// Counted only now, when the PDF is really served.
 			EqualFix_Report::record_download();
 		}
@@ -4479,6 +4539,228 @@ class EqualFix_Settings {
 		return $inst->coverage_model( $result, self::get() );
 	}
 
+	/**
+	 * The per-check-type totals table for a stored audit
+	 * (1.24.0, item 1): check slug => {problems, occurrences,
+	 * pages, capped}. This is the SINGLE source both PDF
+	 * tables (summary and detail) read, so the two can never
+	 * disagree again (ET-050): for audits run by 1.24.0+ it
+	 * is the finish-time accumulation over the full
+	 * occurrence stream; for older stored records it is
+	 * derived by the fallback in type_stats_for() (occurrence
+	 * counts exact from the stored checks summary; problem
+	 * and page counts from the stored findings, which are
+	 * capped, so on a capped legacy record they are a lower
+	 * bound and the surfaces say so where they print them).
+	 *
+	 * @param array $result Audit result.
+	 * @return array<string,array{problems:int,occurrences:int,pages:int,capped:bool}>
+	 */
+	public static function type_stats( $result ) {
+		$inst = new self();
+		return $inst->type_stats_for( $result );
+	}
+
+	/**
+	 * The headline split for a stored audit (1.24.0):
+	 * {problems, error, warning} in DISTINCT problems,
+	 * computed from the coverage model and its per-problem
+	 * groups, so Overview, PDF and statement quote the same
+	 * three numbers.
+	 *
+	 * @param array $result Audit result.
+	 * @return array{problems:int,error:int,warning:int}
+	 */
+	public static function problem_tier_counts( $result ) {
+		$model   = self::coverage_counts( $result );
+		$warning = 0;
+		foreach ( $model['problem_groups'] as $group ) {
+			if ( in_array( $group, self::REVIEW_GROUPS, true ) ) {
+				$warning++;
+			}
+		}
+		$total = (int) $model['d_total'];
+		return array(
+			'problems' => $total,
+			'error'    => $total - $warning,
+			'warning'  => $warning,
+		);
+	}
+
+	/**
+	 * A finding's job group (1.24.0): the public face of
+	 * finding_job_meta()'s classification, for the report's
+	 * per-type tier labelling.
+	 *
+	 * @param array $finding Finding record.
+	 * @return string Group slug.
+	 */
+	public static function finding_group( $finding ) {
+		$inst = new self();
+		$meta = $inst->finding_job_meta( is_array( $finding ) ? $finding : array() );
+		return isset( $meta['group'] ) ? (string) $meta['group'] : 'other';
+	}
+
+	/**
+	 * Whether a job group is warning tier (1.24.0).
+	 *
+	 * @param string $group Group slug.
+	 * @return bool
+	 */
+	public static function is_warning_group( $group ) {
+		return in_array( (string) $group, self::REVIEW_GROUPS, true );
+	}
+
+	/**
+	 * Distinct problems in a set of findings (1.24.0): the
+	 * report's detail headers count a section's findings
+	 * with this, the same identity the coverage model uses,
+	 * so a header can never quote a different unit from the
+	 * summary table above it.
+	 *
+	 * @param array $findings Finding records.
+	 * @return int
+	 */
+	public static function count_problems( $findings ) {
+		if ( ! is_array( $findings ) ) {
+			return 0;
+		}
+		$inst = new self();
+		$seen = array();
+		foreach ( $findings as $finding ) {
+			if ( ! is_array( $finding ) ) {
+				continue;
+			}
+			list( , $identity ) = $inst->problem_identity( $finding );
+			$seen[ $identity ] = true;
+		}
+		return count( $seen );
+	}
+
+	/**
+	 * Job group => check slug (1.24.0): every group
+	 * finding_job_meta() can return, mapped to the audit
+	 * check that produced it. The type_stats rollup and the
+	 * legacy fallback both key on this map; a group missing
+	 * here lands in 'other'.
+	 *
+	 * @param string $group Group slug.
+	 * @return string Check slug, or 'other'.
+	 */
+	private static function group_check_slug( $group ) {
+		$map = array(
+			'alt'                => 'images',
+			'alt-auto'           => 'images',
+			'alt-filename'       => 'images',
+			'alt-duplicate'      => 'images',
+			'alt-junk'           => 'images',
+			'alt-overlong'       => 'images',
+			'alt-repeat'         => 'images',
+			'name-auto'          => 'names',
+			'name-button'        => 'names',
+			'name-link'          => 'names',
+			'name-symbol'        => 'names',
+			'link-generic'       => 'names',
+			'label'              => 'labels',
+			'label-auto'         => 'labels',
+			'lang'               => 'lang',
+			'lang-invalid'       => 'lang',
+			'page-title'         => 'title',
+			'skip'               => 'skip_link',
+			'dup-id'             => 'duplicate_ids',
+			'headings'           => 'headings',
+			'heading-empty'      => 'headings',
+			'embed-title'        => 'embeds',
+			'embed-3p'           => 'embeds',
+			'viewport'           => 'viewport',
+			'aria-ref'           => 'aria_refs',
+			'aria-hidden-focus'  => 'aria_hidden_focus',
+			'interactive'        => 'interactive',
+			'tabindex'           => 'tabindex',
+			'autocomplete'       => 'autocomplete',
+			'table-headers'      => 'tables',
+			'table-header-empty' => 'tables',
+			'media-video'        => 'media',
+			'media-audio'        => 'media',
+			'media-embed'        => 'media',
+			'contrast'           => 'contrast',
+		);
+		return isset( $map[ $group ] ) ? $map[ $group ] : 'other';
+	}
+
+	/**
+	 * The type_stats reader (1.24.0): the stored finish-time
+	 * table when the record carries one; otherwise the
+	 * legacy fallback. The fallback's occurrence counts come
+	 * from the record's stored checks summary (exact: that
+	 * summary is accumulated over the full stream before
+	 * the findings cap, the same stream type_stats is
+	 * accumulated over), while its problem and page counts
+	 * are computed from the stored findings and are
+	 * therefore exact only when the record was not capped.
+	 *
+	 * @param array $result Audit result.
+	 * @return array<string,array{problems:int,occurrences:int,pages:int,capped:bool}>
+	 */
+	private function type_stats_for( $result ) {
+		if ( is_array( $result ) && isset( $result['type_stats'] ) && is_array( $result['type_stats'] ) ) {
+			return $result['type_stats'];
+		}
+		$stats = array();
+		if ( ! is_array( $result ) ) {
+			return $stats;
+		}
+		if ( ! empty( $result['checks'] ) && is_array( $result['checks'] ) ) {
+			foreach ( $result['checks'] as $row ) {
+				if ( ! is_array( $row ) || ! isset( $row['slug'] ) || ! isset( $row['findings'] ) ) {
+					continue;
+				}
+				$count = (int) $row['findings'];
+				if ( $count > 0 ) {
+					$stats[ (string) $row['slug'] ] = array(
+						'problems'    => 0,
+						'occurrences' => $count,
+						'pages'       => 0,
+						'capped'      => false,
+					);
+				}
+			}
+		}
+		$identities = array(); // slug => identity => true.
+		$pages      = array(); // slug => url => true.
+		if ( ! empty( $result['findings'] ) && is_array( $result['findings'] ) ) {
+			foreach ( $result['findings'] as $finding ) {
+				if ( ! is_array( $finding ) ) {
+					continue;
+				}
+				$meta = $this->finding_job_meta( $finding );
+				$slug = self::group_check_slug( isset( $meta['group'] ) ? (string) $meta['group'] : 'other' );
+				list( , $identity ) = $this->problem_identity( $finding );
+				$identities[ $slug ][ $identity ] = true;
+				if ( ! empty( $finding['pages'] ) && is_array( $finding['pages'] ) ) {
+					foreach ( $finding['pages'] as $spread_url ) {
+						$pages[ $slug ][ (string) $spread_url ] = true;
+					}
+				} elseif ( isset( $finding['url'] ) ) {
+					$pages[ $slug ][ (string) $finding['url'] ] = true;
+				}
+				if ( ! isset( $stats[ $slug ] ) ) {
+					$stats[ $slug ] = array(
+						'problems'    => 0,
+						'occurrences' => 0,
+						'pages'       => 0,
+						'capped'      => false,
+					);
+				}
+			}
+		}
+		foreach ( $identities as $slug => $set ) {
+			$stats[ $slug ]['problems'] = count( $set );
+			$stats[ $slug ]['pages']    = isset( $pages[ $slug ] ) ? count( $pages[ $slug ] ) : 0;
+		}
+		return $stats;
+	}
+
 	private function coverage_model( $result, $settings ) {
 		$model = array(
 			'total'         => 0,
@@ -4532,6 +4814,12 @@ class EqualFix_Settings {
 			'd_free_gated_off' => 0,
 			'problem_buckets'  => array(),
 			'problem_pages'    => array(),
+			// Each problem's job group (1.24.0), parallel to
+			// problem_buckets: the report and statement read
+			// it to split the headline into error-tier and
+			// warning-tier problems from this one model, so
+			// no surface re-derives the tier from titles.
+			'problem_groups'   => array(),
 		);
 		if ( ! is_array( $result ) || empty( $result['findings'] ) ) {
 			return $model;
@@ -4584,10 +4872,22 @@ class EqualFix_Settings {
 					'review'    => $is_review_group,
 					'pro'       => false,
 					'pro_rules' => false,
+					'group'     => $group,
 				);
 				$occ_pages[ $identity ] = array();
 			}
-			$occ_pages[ $identity ][ isset( $finding['url'] ) ? (string) $finding['url'] : '' ] = true;
+			// A finding that carries a 'pages' array (the
+			// site-level skip-link finding, 1.24.0) stands for
+			// every page in it: register each one, so this
+			// problem's page spread is the true spread, not
+			// just the page the stored record points at.
+			if ( ! empty( $finding['pages'] ) && is_array( $finding['pages'] ) ) {
+				foreach ( $finding['pages'] as $spread_url ) {
+					$occ_pages[ $identity ][ (string) $spread_url ] = true;
+				}
+			} else {
+				$occ_pages[ $identity ][ isset( $finding['url'] ) ? (string) $finding['url'] : '' ] = true;
+			}
 			$fixed     = false;
 			$fixed_pro = false;
 			if ( EqualFix_Audit::CAT_FIX_A === $finding['category'] ) {
@@ -4673,6 +4973,7 @@ class EqualFix_Settings {
 			}
 			$model['problem_buckets'][ $identity ] = $bucket;
 			$model['problem_pages'][ $identity ]   = count( $occ_pages[ $identity ] );
+			$model['problem_groups'][ $identity ]  = $o['group'];
 			$model['d_total']++;
 			switch ( $bucket ) {
 				case 'fixed':
@@ -4913,13 +5214,18 @@ class EqualFix_Settings {
 		// finding Pro would draft for counts as draftable here,
 		// so no surface under- or over-promises against the
 		// queue (2026-11-15 batch: duplicate + junk titles added
-		// alongside the shipped missing/filename titles).
+		// alongside the shipped missing/filename titles; the
+		// three "Alt text repeats..." titles added in 1.25.0,
+		// the release that extends Pro's queue to them).
 		$alt_titles = array(
 			'Alt text contains a file name or redundant phrase',
 			'Alt text is just a file name',
 			'Duplicate alt text',
 			'Alt text looks like placeholder text or keyword stuffing',
 			'Alt text is very long',
+			'Alt text repeats the image title',
+			'Alt text repeats the link text',
+			'Alt text repeats the figure caption',
 		);
 		return false !== stripos( $finding['title'], 'missing alt text' )
 			|| in_array( $finding['title'], $alt_titles, true )
@@ -5008,6 +5314,13 @@ class EqualFix_Settings {
 	 */
 	private function run_audit() {
 		$previous = get_option( self::AUDIT_OPTION, null );
+		// CAS anchor (1.25.0, ET-044): taken over the raw
+		// stored bytes in the same breath as the read above,
+		// so the new run's first save replaces exactly the
+		// record this request read — if another writer lands
+		// a save in between, the first save loses its fence
+		// and the start stops silently instead of clobbering.
+		$this->cas_take_anchor( $this->stored_audit_raw() );
 		// One audit at a time (loop round 3, S3-3 — the same
 		// class as the round-1 generation lock, proven on the
 		// rig: a second start read the FIRST run's partial
@@ -5125,6 +5438,11 @@ class EqualFix_Settings {
 			'previous_time'  => $prev_time,
 			'previous_problems' => $prev_problems,
 			'steps'          => 0,
+			// Write sequence (1.25.0, ET-044): the count of
+			// this run's landed CAS saves, incremented by
+			// save_audit_progress() and copied onto the
+			// finished result by finish_audit().
+			'write_seq'      => 0,
 			// Tier 2 (T2-02/T2-05): per-check outcomes and
 			// readability counts, accumulated page by page.
 			// Additive state — nothing else reads these keys,
@@ -5132,6 +5450,20 @@ class EqualFix_Settings {
 			// the finished forms (the renderers check isset()).
 			'checks'         => array(),
 			'readability'    => array( 'words' => 0, 'sentences' => 0, 'syllables' => 0, 'pages' => 0 ),
+			// Type totals accumulation (1.24.0, item 1): the
+			// finish-time type_stats table is accumulated over
+			// the full occurrence stream, page by page, in
+			// these five keys — pids: problem identity => job
+			// group; pocc: group => occurrence count; ppages:
+			// group => page URL => true; pcapped: group =>
+			// true once the identity cap stopped new problems
+			// for that group; site_pages: the page spread of
+			// the site-level skip-link finding (item 5).
+			'pids'           => array(),
+			'pocc'           => array(),
+			'ppages'         => array(),
+			'pcapped'        => array(),
+			'site_pages'     => array(),
 		);
 		$this->audit_step( $state );
 	}
@@ -5154,7 +5486,14 @@ class EqualFix_Settings {
 		if ( ! isset( $_GET['_wpnonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'equalfix_continue_' . $token ) ) {
 			return;
 		}
-		$result = get_option( self::AUDIT_OPTION, null );
+		// CAS anchor (1.25.0, ET-044): the record is loaded
+		// from its raw stored bytes and the anchor is taken
+		// over those same bytes, so the state this request
+		// steps and the bytes its saves compare against are
+		// one and the same record.
+		$raw    = $this->stored_audit_raw();
+		$result = null === $raw ? null : maybe_unserialize( $raw ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- Reading the plugin's own stored record from its raw bytes.
+		$this->cas_take_anchor( $raw );
 		if ( is_array( $result ) && empty( $result['step_state'] ) ) {
 			// No live run behind this URL. On the AJAX chain a
 			// COMPLETE record means the browser lost the finish
@@ -5171,6 +5510,20 @@ class EqualFix_Settings {
 			// just returns and the admin page loads as before.
 			if ( ! empty( $result['complete'] ) && ! empty( $_GET['equalfix_ajax'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- the continuation nonce was verified above.
 				$this->ajax_mode = true;
+				// Stale-token finish (1.25.0, ET-046): a
+				// completed record carries the token of the
+				// run that finished it. A delayed continuation
+				// from a SUPERSEDED run must not be handed the
+				// new run's finish message — it is answered
+				// 'superseded' and its chain ends there.
+				// Records stored before this build carry no
+				// run token: they keep the finish-message
+				// behaviour below for one release (the same
+				// sunset convention the codebase uses for
+				// fingerprint transitions).
+				if ( isset( $result['run_token'] ) && '' !== (string) $result['run_token'] && ! hash_equals( (string) $result['run_token'], $token ) ) {
+					$this->ajax_respond( array( 'ok' => true, 'status' => 'superseded', 'message' => '' ) );
+				}
 				try {
 					$this->redirect( 'audit', $this->stored_finish_message( $result ) );
 				} catch ( EqualFix_Ajax_Done $done ) {
@@ -5260,11 +5613,33 @@ class EqualFix_Settings {
 		// This request's run token, for the render-death
 		// handler's ownership check (round 4, S4-1).
 		self::$watch_token = isset( $state['token'] ) ? (string) $state['token'] : '';
-		if ( function_exists( 'set_time_limit' ) ) {
-			@set_time_limit( 0 ); // phpcs:ignore Squiz.PHP.DiscouragedFunctions
-		}
-		if ( function_exists( 'ignore_user_abort' ) ) {
-			ignore_user_abort( true );
+		if ( $this->ajax_mode ) {
+			// AJAX steps stop outliving their client (1.25.0,
+			// ET-044): the shipped step asked PHP to ignore
+			// the client going away and lifted its time limit
+			// entirely, so a continuation whose browser had
+			// closed or whose response was dropped kept
+			// running as a zombie and could overlap the next
+			// continuation of the same run. An AJAX step now
+			// runs under a ~25 s cap and honours aborts (the
+			// page loop checks connection_aborted() and saves
+			// before returning); the CAS fence covers the
+			// overlap that remains. The classic redirect flow
+			// keeps the shipped behaviour below — its client
+			// is a full page load following the chain.
+			if ( function_exists( 'set_time_limit' ) ) {
+				@set_time_limit( 25 ); // phpcs:ignore Squiz.PHP.DiscouragedFunctions
+			}
+			if ( function_exists( 'ignore_user_abort' ) ) {
+				ignore_user_abort( false );
+			}
+		} else {
+			if ( function_exists( 'set_time_limit' ) ) {
+				@set_time_limit( 0 ); // phpcs:ignore Squiz.PHP.DiscouragedFunctions
+			}
+			if ( function_exists( 'ignore_user_abort' ) ) {
+				ignore_user_abort( true );
+			}
 		}
 		// Lock refresh: a stepped run can legitimately live
 		// far longer than the lock's ten minutes in total
@@ -5338,8 +5713,13 @@ class EqualFix_Settings {
 		// the request mid-render. This save is the one save not
 		// token re-checked (see audit_token_current()): it is
 		// the write that establishes the run in storage, covered
-		// by the entry checks.
-		$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+		// by the entry checks. Since 1.25.0 it IS CAS-fenced
+		// (ET-044): if the anchor taken at this request's entry
+		// no longer matches, another writer owns the record
+		// and this step stops before doing any work.
+		if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+			return;
+		}
 		// ET-040 (revised): arm the memory reserve now that
 		// the entry save has landed — never before it, so the
 		// reserve's footprint can never squeeze the one write
@@ -5355,6 +5735,15 @@ class EqualFix_Settings {
 		$deadline   = microtime( true ) + $this->audit_step_budget();
 		$first_page = true;
 		while ( ! empty( $state['urls'] ) ) {
+			if ( $this->ajax_mode && function_exists( 'connection_aborted' ) && connection_aborted() ) {
+				// Client gone (1.25.0, ET-044): save what this
+				// step has and return WITHOUT chaining or
+				// finishing — the stored queue stays exactly
+				// as continuable as it was, and no zombie is
+				// left writing behind the next continuation.
+				$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+				return;
+			}
 			if ( ! $first_page && microtime( true ) >= $deadline ) {
 				break;
 			}
@@ -5389,6 +5778,19 @@ class EqualFix_Settings {
 				}
 				$state['ok']++;
 				$page_findings = $audit->audit_page( $html, $url );
+				// Type totals + site finding (1.24.0): the
+				// type_stats accumulation runs on the page's
+				// RAW findings — before the findings cap below
+				// and before the skip-link dedupe — so the
+				// finish-time table describes the full stream;
+				// the dedupe then reduces the page's set to
+				// what is stored and counted in 'total', and
+				// its removed count is subtracted from this
+				// page's skip_link checks figure underneath,
+				// keeping the checks summary in the same
+				// (stored) unit as the total it sits beside.
+				$this->accumulate_type_stats( $page_findings, $url, $state );
+				list( $page_findings, $skip_removed ) = $this->dedupe_skip_link( $page_findings, $url, $state );
 				// Tier 2 (T2-02): this page's per-check outcomes
 				// (slug => findings produced; a slug present with
 				// 0 means the check ran and passed on this page).
@@ -5396,6 +5798,9 @@ class EqualFix_Settings {
 					$state['checks'] = array();
 				}
 				foreach ( $audit->last_page_checks() as $slug => $n ) {
+					if ( 'skip_link' === $slug && $skip_removed > 0 ) {
+						$n = max( 0, (int) $n - $skip_removed );
+					}
 					if ( ! isset( $state['checks'][ $slug ] ) ) {
 						$state['checks'][ $slug ] = array( 'findings' => 0, 'pages' => 0 );
 					}
@@ -5439,7 +5844,13 @@ class EqualFix_Settings {
 			if ( ! $this->audit_token_current( $state ) ) {
 				return;
 			}
-			$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+			// CAS fence (1.25.0, ET-044): a save that loses
+			// its fence stops the step silently — the other
+			// writer's progress stands, this step's in-memory
+			// page is simply not recorded by this request.
+			if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+				return;
+			}
 		}
 
 		if ( ! empty( $state['urls'] ) ) {
@@ -5464,6 +5875,153 @@ class EqualFix_Settings {
 	}
 
 	/**
+	 * Accumulate one page's RAW findings into the run's
+	 * type-totals state (1.24.0, item 1). Runs before the
+	 * findings cap and before the skip-link dedupe, so the
+	 * finish-time type_stats table describes the full
+	 * occurrence stream — the same stream the checks summary
+	 * is accumulated over, which is what makes the two
+	 * reconcilable by construction.
+	 *
+	 * The identity set is capped at 5000 entries (the same
+	 * bound MAX_PAGES puts on pages, far above it in
+	 * practice: 25 pages cannot produce 5000 distinct
+	 * problems): past the cap, occurrences keep counting
+	 * (they are the exact figure) and the affected groups
+	 * are marked capped, so their problem counts read as
+	 * the lower bound they are.
+	 *
+	 * @param array  $page_findings The page's findings, raw.
+	 * @param string $url           The page's URL.
+	 * @param array  $state         Run state (by reference).
+	 */
+	private function accumulate_type_stats( $page_findings, $url, &$state ) {
+		foreach ( array( 'pids', 'pocc', 'ppages', 'pcapped' ) as $key ) {
+			if ( ! isset( $state[ $key ] ) || ! is_array( $state[ $key ] ) ) {
+				$state[ $key ] = array();
+			}
+		}
+		foreach ( (array) $page_findings as $finding ) {
+			if ( ! is_array( $finding ) ) {
+				continue;
+			}
+			$meta  = $this->finding_job_meta( $finding );
+			$group = isset( $meta['group'] ) ? (string) $meta['group'] : 'other';
+			$state['pocc'][ $group ] = ( isset( $state['pocc'][ $group ] ) ? (int) $state['pocc'][ $group ] : 0 ) + 1;
+			$state['ppages'][ $group ][ (string) $url ] = true;
+			list( , $identity ) = $this->problem_identity( $finding );
+			if ( ! isset( $state['pids'][ $identity ] ) ) {
+				if ( count( $state['pids'] ) >= 5000 ) {
+					$state['pcapped'][ $group ] = true;
+				} else {
+					$state['pids'][ $identity ] = $group;
+				}
+			}
+		}
+	}
+
+	/**
+	 * The site-level skip-link dedupe (1.24.0, item 5): a
+	 * missing skip link is a fact about the site's theme,
+	 * not about each page, so a run stores ONE finding for
+	 * it no matter how many pages lack one. The first
+	 * page's finding is kept with its URL rewritten to the
+	 * site's home URL, which makes its dismissal
+	 * fingerprint deterministic across runs (with the first
+	 * page's own URL, the fingerprint, and any dismissal on
+	 * it, would move whenever the audited page set changed).
+	 * Every page lacking a skip link is recorded in
+	 * $state['site_pages']['skip_link']; finish_audit()
+	 * stamps the list onto the stored finding as its
+	 * 'pages'. The dead-target finding ("Skip link points
+	 * to a target that does not exist") is a per-page
+	 * content fact and is never deduped.
+	 *
+	 * Migration note, stated plainly: this family's
+	 * fingerprint changes once (first-page URL to home
+	 * URL), so dismissals recorded against pre-1.24.0
+	 * missing-skip-link findings no longer match and the
+	 * finding reappears once, for the owner to dismiss
+	 * again under the stable fingerprint.
+	 *
+	 * @param array  $page_findings The page's findings (post-accumulation).
+	 * @param string $url           The page's URL.
+	 * @param array  $state         Run state (by reference).
+	 * @return array{0: array, 1: int} Kept findings, removed count.
+	 */
+	private function dedupe_skip_link( $page_findings, $url, &$state ) {
+		if ( ! isset( $state['site_pages'] ) || ! is_array( $state['site_pages'] ) ) {
+			$state['site_pages'] = array();
+		}
+		$kept    = array();
+		$removed = 0;
+		foreach ( (array) $page_findings as $finding ) {
+			if ( is_array( $finding ) && isset( $finding['title'] ) && 'No skip-to-content link' === $finding['title'] ) {
+				if ( empty( $state['site_pages']['skip_link'] ) ) {
+					$state['site_pages']['skip_link'] = array( (string) $url );
+					$finding['url'] = home_url( '/' );
+					$kept[] = $finding;
+				} else {
+					$state['site_pages']['skip_link'][] = (string) $url;
+					$removed++;
+				}
+				continue;
+			}
+			$kept[] = $finding;
+		}
+		return array( $kept, $removed );
+	}
+
+	/**
+	 * Roll the run's type-totals state up into the stored
+	 * type_stats table (1.24.0): check slug => {problems,
+	 * occurrences, pages, capped}. Pages are the union of
+	 * the contributing groups' page sets (a check's groups
+	 * can overlap on a page, and the union counts it once).
+	 *
+	 * @param array $state Run state at finish time.
+	 * @return array<string,array{problems:int,occurrences:int,pages:int,capped:bool}>
+	 */
+	private function rollup_type_stats( $state ) {
+		$stats = array();
+		$pages = array(); // slug => url => true.
+		foreach ( ( isset( $state['pids'] ) && is_array( $state['pids'] ) ? $state['pids'] : array() ) as $group ) {
+			$slug = self::group_check_slug( (string) $group );
+			if ( ! isset( $stats[ $slug ] ) ) {
+				$stats[ $slug ] = array( 'problems' => 0, 'occurrences' => 0, 'pages' => 0, 'capped' => false );
+			}
+			$stats[ $slug ]['problems']++;
+		}
+		foreach ( ( isset( $state['pocc'] ) && is_array( $state['pocc'] ) ? $state['pocc'] : array() ) as $group => $n ) {
+			$slug = self::group_check_slug( (string) $group );
+			if ( ! isset( $stats[ $slug ] ) ) {
+				$stats[ $slug ] = array( 'problems' => 0, 'occurrences' => 0, 'pages' => 0, 'capped' => false );
+			}
+			$stats[ $slug ]['occurrences'] += (int) $n;
+		}
+		foreach ( ( isset( $state['ppages'] ) && is_array( $state['ppages'] ) ? $state['ppages'] : array() ) as $group => $urls ) {
+			$slug = self::group_check_slug( (string) $group );
+			foreach ( (array) $urls as $u => $on ) {
+				$pages[ $slug ][ $u ] = true;
+			}
+		}
+		foreach ( ( isset( $state['pcapped'] ) && is_array( $state['pcapped'] ) ? $state['pcapped'] : array() ) as $group => $on ) {
+			if ( $on ) {
+				$slug = self::group_check_slug( (string) $group );
+				if ( isset( $stats[ $slug ] ) ) {
+					$stats[ $slug ]['capped'] = true;
+				}
+			}
+		}
+		foreach ( $pages as $slug => $set ) {
+			if ( isset( $stats[ $slug ] ) ) {
+				$stats[ $slug ]['pages'] = count( $set );
+			}
+		}
+		return $stats;
+	}
+
+	/**
 	 * The step budget for this request, in seconds
 	 * (resumable audit, 1.22.0): the STEP_BUDGET_SECONDS
 	 * constant read through the equalfix_audit_step_budget
@@ -5484,11 +6042,12 @@ class EqualFix_Settings {
 	 * a run superseded mid-step (a second admin's Start
 	 * again landing while this step was inside a fetch)
 	 * stops silently — no save, no finish, no notice — so
-	 * only the superseding run ever finishes. The check is
-	 * a re-read and compare, not an atomic
-	 * compare-and-swap; the residual race is the few
-	 * statements between the final re-check and
-	 * finish_audit()'s result write.
+	 * only the superseding run ever finishes. Since 1.25.0
+	 * (ET-044) the saves themselves are compare-and-swap
+	 * writes (see cas_write_audit()), so this re-check is
+	 * now the early exit rather than the only fence: a
+	 * same-run overlap the token cannot see (two requests
+	 * of THIS run) is stopped by the CAS anchor instead.
 	 *
 	 * @param array $state Run state.
 	 * @return bool
@@ -5499,6 +6058,119 @@ class EqualFix_Settings {
 		}
 		$stored_token = $this->stored_audit_token();
 		return '' !== $stored_token && hash_equals( $stored_token, (string) $state['token'] );
+	}
+
+	/**
+	 * The audit record's raw stored bytes, read from the
+	 * options table directly (the cache-bypass read
+	 * stored_audit_token() also performs, returning the
+	 * full value instead of one field). CAS anchors are
+	 * taken over these bytes (1.25.0, ET-044): the anchor
+	 * must describe exactly what is stored, not what a
+	 * per-request cache believes is stored.
+	 *
+	 * @return string|null Raw option_value, or null when
+	 *                     no row is stored.
+	 */
+	private function stored_audit_raw() {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			$stored = get_option( self::AUDIT_OPTION, null );
+			return is_array( $stored ) ? serialize( $stored ) : null;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The CAS anchor must read current storage, not the per-request option cache.
+		$raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", self::AUDIT_OPTION ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from $wpdb.
+		return is_string( $raw ) ? $raw : null;
+	}
+
+	/**
+	 * Take this request's CAS anchor from raw stored bytes
+	 * (1.25.0, ET-044). Called by the two step entry points
+	 * with the exact bytes the run's state was loaded from,
+	 * and by the render-death handler with the bytes it
+	 * read at death time.
+	 *
+	 * @param string|null $raw Raw stored bytes, or null
+	 *                         when no row is stored.
+	 */
+	private function cas_take_anchor( $raw ) {
+		$this->cas_anchor     = null === $raw ? null : md5( $raw );
+		$this->cas_anchor_set = true;
+	}
+
+	/**
+	 * Write the audit record as a compare-and-swap against
+	 * this request's anchor (1.25.0, ET-044). The UPDATE
+	 * carries the anchor in its WHERE clause, so it lands
+	 * only while the stored bytes are still the bytes this
+	 * request anchored on; a competing writer's save in
+	 * between makes it affect zero rows, which is a lost
+	 * fence, not an error: the caller stops silently and
+	 * the other writer's state stands. Each landed write
+	 * re-anchors on the bytes it wrote, so a step's own
+	 * successive saves chain. The direct UPDATE preserves
+	 * the row's autoload = false, exactly as the
+	 * update_option( ..., false ) writes it replaces did.
+	 * With no anchor in force (a write outside a stepped
+	 * run) the plain update_option() path is kept.
+	 *
+	 * @param array $record The record to store.
+	 * @return bool True when the record is stored (or was
+	 *              already stored byte-identically), false
+	 *              when the fence was lost.
+	 */
+	private function cas_write_audit( $record ) {
+		global $wpdb;
+		if ( ! $this->cas_anchor_set || ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return update_option( self::AUDIT_OPTION, $record, false );
+		}
+		$value = serialize( $record ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Must match the bytes update_option() would store.
+		if ( null === $this->cas_anchor ) {
+			// The anchor saw no row: insert semantics. If a
+			// row appeared since the anchor was taken,
+			// add_option() fails and this writer has lost
+			// the fence before its first save.
+			if ( ! add_option( self::AUDIT_OPTION, $record, '', false ) ) {
+				return false;
+			}
+			$this->cas_anchor = md5( $value );
+			return true;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The compare-and-swap write IS the storage access; caching must not mediate it.
+		$rows = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND MD5(option_value) = %s", $value, self::AUDIT_OPTION, $this->cas_anchor ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from $wpdb.
+		if ( false === $rows ) {
+			return false;
+		}
+		if ( 0 === (int) $rows ) {
+			// Zero rows is ambiguous: the anchor may no
+			// longer match (a lost fence), or the new value
+			// may be byte-identical to the stored one, in
+			// which case MySQL counts no changed row. A
+			// re-read separates the two: the write counts
+			// as landed only when the stored bytes are
+			// still the anchor AND already equal the value.
+			$now = $this->stored_audit_raw();
+			return null !== $now && md5( $now ) === $this->cas_anchor && $now === $value;
+		}
+		$this->cas_anchor = md5( $value );
+		// The direct write bypasses update_option(), so the
+		// per-request option caches are refreshed by hand,
+		// the way update_option() itself maintains them:
+		// later get_option() reads in this request (the
+		// render-death handler is one) must see the record
+		// this request just stored, not the one it loaded.
+		// The alloptions refresh matters on installs where
+		// the record is autoloaded (an 'auto' autoload value
+		// is enough): there get_option() serves the
+		// alloptions copy first, and a per-option refresh
+		// alone would leave it stale.
+		wp_cache_set( self::AUDIT_OPTION, $record, 'options' );
+		$alloptions = wp_load_alloptions();
+		if ( is_array( $alloptions ) && array_key_exists( self::AUDIT_OPTION, $alloptions ) ) {
+			$alloptions[ self::AUDIT_OPTION ] = $record;
+			wp_cache_set( 'alloptions', $alloptions, 'options' );
+		}
+		return true;
 	}
 
 	/**
@@ -5554,7 +6226,12 @@ class EqualFix_Settings {
 			if ( ! $this->audit_token_current( $state ) ) {
 				return 'stopped';
 			}
-			$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+			if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+				// CAS fence lost (1.25.0, ET-044): the same
+				// silent stop as a supersede — no chain, no
+				// finish, the other writer's state stands.
+				return 'stopped';
+			}
 			if ( $this->ajax_mode ) {
 				// Smooth batch: the run continues over AJAX —
 				// the JS follows the SAME continuation (same
@@ -5664,7 +6341,11 @@ class EqualFix_Settings {
 		// during discovery leaves the walk's state behind
 		// to resume from. This is the save that establishes
 		// the run in storage, so it is not token re-checked.
-		$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+		// It IS CAS-fenced since 1.25.0 (ET-044): a lost
+		// fence stops the step before any document is read.
+		if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+			return;
+		}
 		// ET-040 (revised): arm the memory reserve now that
 		// the discovery entry save has landed — the same
 		// after-the-entry-save rule as the pages phase (see
@@ -5679,12 +6360,13 @@ class EqualFix_Settings {
 				// After every document: re-check ownership,
 				// then save. A superseded run writes nothing
 				// more; the walk aborts and the step stops
-				// silently.
+				// silently. A CAS fence loss (1.25.0, ET-044)
+				// aborts the walk the same way: the save's
+				// false is the callback's false.
 				if ( ! $this->audit_token_current( $state ) ) {
 					return false;
 				}
-				$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
-				return true;
+				return $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
 			}
 		);
 		if ( 'aborted' === $status ) {
@@ -5954,6 +6636,15 @@ class EqualFix_Settings {
 		if ( ! is_array( $result ) || empty( $result['step_state'] ) || empty( $result['step_state']['urls'] ) ) {
 			return;
 		}
+		// CAS anchor (1.25.0, ET-044): this handler's saves
+		// fence against the record as it stands at death
+		// time, read from storage directly — the get_option()
+		// above can be serving this request's earlier reads
+		// from the per-request cache. If another writer has
+		// landed since, the saves below lose their fence and
+		// write nothing: this handler's save is a bonus path,
+		// and the owning writer's state stands.
+		$this->cas_take_anchor( $this->stored_audit_raw() );
 		$state = $result['step_state'];
 		// Ownership (round 4, S4-1): act only on THIS request's
 		// own run. If the run this watch belongs to was
@@ -5980,8 +6671,31 @@ class EqualFix_Settings {
 		);
 		if ( ! empty( $state['urls'] ) && $state['steps'] <= 60 ) {
 			$state['steps']++;
-			$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
-			header( 'Location: ' . $this->continue_url( $state ) );
+			if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+				// CAS fence lost (1.25.0, ET-044): another
+				// writer owns the run; this handler writes
+				// nothing more and sends the browser nowhere.
+				return;
+			}
+			$continue = $this->continue_url( $state );
+			if ( ! headers_sent() ) {
+				header( 'Location: ' . $continue );
+			} else {
+				// ET-047 (1.25.0): core hooks its output-buffer
+				// flush to the 'shutdown' action, which runs
+				// BEFORE this shutdown function, so on a death
+				// where the flush already committed output the
+				// header redirect cannot be sent and the chain
+				// used to end on whatever partial page the
+				// browser was holding. The progress above is
+				// already saved either way — only the carry is
+				// at stake — so the fallback carries the
+				// browser itself: a meta refresh to the same
+				// continuation URL, with a plain link for any
+				// client that ignores it.
+				echo '<meta http-equiv="refresh" content="0; url=' . esc_url( $continue ) . '">'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_url() applied inline; a shutdown fallback carries no other output channel.
+				echo '<p><a href="' . esc_url( $continue ) . '">' . esc_html__( 'Continue the check', 'equalfix' ) . '</a></p>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Both parts escaped inline.
+			}
 			return;
 		}
 		// Supersede re-check (resumable audit, 1.22.0),
@@ -5994,7 +6708,11 @@ class EqualFix_Settings {
 		if ( '' === $stored_token || ! hash_equals( $stored_token, self::$watch_token ) ) {
 			return;
 		}
-		$this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state );
+		if ( ! $this->save_audit_progress( $state['pages'], $state['findings'], $state['total'], $state['ok'], $state ) ) {
+			// CAS fence lost (1.25.0, ET-044): no finish from
+			// a writer that no longer owns the record.
+			return;
+		}
 		// ET-040: in AJAX mode finish_audit() ends in
 		// redirect(), which THROWS EqualFix_Ajax_Done — and
 		// from a shutdown function nothing catches it, so a
@@ -6178,7 +6896,56 @@ class EqualFix_Settings {
 				'fallback'    => ! empty( $state['disc_summary']['fallback'] ),
 			);
 		}
-		update_option( self::AUDIT_OPTION, $result, false );
+		// Type totals (1.24.0, item 1): the single source both
+		// PDF tables read, rolled up from the run's
+		// accumulation over the full occurrence stream.
+		// Additive like 'discovery' above: readers that
+		// normalise through a key list pick it up explicitly
+		// (the report does), and type_stats() derives the
+		// same table by fallback for records stored before
+		// this batch.
+		$result['type_stats'] = $this->rollup_type_stats( $state );
+		// Run token + write sequence (1.25.0, ET-044/ET-046):
+		// the token names the run that produced this result,
+		// so the lost-finish branch can tell a delayed
+		// continuation of THIS run (answer the finish
+		// message) from one of a superseded run (answer
+		// 'superseded'); the sequence is the count of the
+		// run's landed CAS saves, copied from the state the
+		// saves themselves carried.
+		$result['run_token'] = isset( $state['token'] ) ? (string) $state['token'] : '';
+		$result['write_seq'] = isset( $state['write_seq'] ) ? (int) $state['write_seq'] : 0;
+		// Site finding (1.24.0, item 5): stamp the recorded
+		// page spread onto the stored skip-link finding. If
+		// the finding fell outside the stored set (the
+		// 300-finding cap), the spread is stored at result
+		// level instead, so it survives either way; the
+		// type totals above carry the counts regardless.
+		if ( ! empty( $state['site_pages']['skip_link'] ) && is_array( $state['site_pages']['skip_link'] ) ) {
+			$skip_urls   = array_values( $state['site_pages']['skip_link'] );
+			$stamped     = false;
+			foreach ( $result['findings'] as $fi => $stored_finding ) {
+				if ( is_array( $stored_finding ) && isset( $stored_finding['title'] ) && 'No skip-to-content link' === $stored_finding['title'] ) {
+					$result['findings'][ $fi ]['pages'] = $skip_urls;
+					$stamped = true;
+					break;
+				}
+			}
+			if ( ! $stamped ) {
+				$result['site_pages'] = array( 'skip_link' => $skip_urls );
+			}
+		}
+		// CAS fencing (1.25.0, ET-044): the result write is a
+		// compare-and-swap like every progress save. On a
+		// lost fence there is NO result write, NO history
+		// append and NO equalfix_audit_complete below — the
+		// one-click Pro switch's audit-completion trigger
+		// must never fire for a run that lost its fence —
+		// and the caller stops silently, exactly as it does
+		// for a superseded run.
+		if ( ! $this->cas_write_audit( $result ) ) {
+			return false;
+		}
 		// The run is over: release the single-run lock (round
 		// 3, S3-3). The render-death path reaches this method
 		// too, so an interrupted run frees the lock here; a
@@ -6265,8 +7032,24 @@ class EqualFix_Settings {
 	 * @param array $findings  Stored findings so far.
 	 * @param int   $total_all True findings total so far.
 	 * @param int   $ok_count  Pages successfully fetched so far.
+	 * @return bool False when the save lost its CAS fence
+	 *              (1.25.0): the run belongs to another
+	 *              writer and the caller stops silently.
 	 */
-	private function save_audit_progress( $pages, $findings, $total_all, $ok_count, $state = null ) {
+	private function save_audit_progress( $pages, $findings, $total_all, $ok_count, &$state = null ) {
+		if ( $state ) {
+			// Write sequence (1.25.0, ET-044): counts this
+			// run's landed saves, incremented here — the one
+			// place every save passes through — so the stored
+			// step state always carries the sequence of the
+			// write that stored it. finish_audit() copies it
+			// onto the result. The increment rides the state
+			// by reference, so the caller's copy and the
+			// stored copy agree; a save that loses its CAS
+			// fence stops the step, so its unlanded increment
+			// is never stored by anyone.
+			$state['write_seq'] = ( isset( $state['write_seq'] ) ? (int) $state['write_seq'] : 0 ) + 1;
+		}
 		$snapshot = array(
 			'time'          => current_time( 'mysql' ),
 			// Epoch twin of 'time' (round 3, S3-3): the
@@ -6292,7 +7075,12 @@ class EqualFix_Settings {
 			// token. Present only while a stepped run is alive.
 			$snapshot['step_state'] = $state;
 		}
-		update_option( self::AUDIT_OPTION, $snapshot, false );
+		// CAS fencing (1.25.0, ET-044): the save lands only
+		// while this request still owns the stored record.
+		// False means another writer owns the run now and
+		// the caller must stop silently, without chaining
+		// or finishing.
+		return $this->cas_write_audit( $snapshot );
 	}
 
 	/**
@@ -7817,6 +8605,10 @@ class EqualFix_Settings {
 			'alt'                => __( 'Images are missing descriptions', 'equalfix' ),
 			'alt-auto'           => __( 'Images that can be described automatically', 'equalfix' ),
 			'alt-filename'       => __( 'Image descriptions that are just a file name', 'equalfix' ),
+			'alt-duplicate'      => __( 'Images sharing one description', 'equalfix' ),
+			'alt-junk'           => __( 'Descriptions that look like placeholder text', 'equalfix' ),
+			'alt-overlong'       => __( 'Descriptions that are too long', 'equalfix' ),
+			'alt-repeat'         => __( 'Descriptions that repeat nearby text', 'equalfix' ),
 			'name-auto'          => __( 'Buttons and links that can be named automatically', 'equalfix' ),
 			'name-button'        => __( 'Buttons have no name for screen readers', 'equalfix' ),
 			'name-link'          => __( 'Links have no name for screen readers', 'equalfix' ),
@@ -8148,6 +8940,56 @@ class EqualFix_Settings {
 			$meta['name']        = __( 'Descriptions that are just a file name', 'equalfix' );
 			$meta['problem']     = __( 'This image’s description is just its file name.', 'equalfix' );
 			$meta['why']         = __( 'A file name tells a screen-reader user nothing about what the picture shows.', 'equalfix' );
+			$meta['kind']        = 'manual-first';
+			$meta['manual_kind'] = 'alt';
+			return $meta;
+		}
+		// The alt-quality groups (1.24.0): duplicate, junk,
+		// overlong and repeats-nearby-text findings previously
+		// fell through to the 'other' bucket, unclassified and
+		// counted in the error tier. They are judgement calls
+		// about written words, so they join REVIEW_GROUPS as
+		// warning-tier groups with the same review-shaped meta
+		// as the filename branch (manual alt work, never
+		// drafted: is_queue_eligible() is deliberately NOT
+		// extended to them, plan §13 decision 5).
+		if ( 'Duplicate alt text' === $title ) {
+			$meta['group']       = 'alt-duplicate';
+			$meta['name']        = __( 'Images sharing one description', 'equalfix' );
+			$meta['problem']     = __( 'This image shares its description with another image that leads somewhere else.', 'equalfix' );
+			$meta['why']         = __( 'Screen-reader users hear one description for different images and cannot tell them apart.', 'equalfix' );
+			$meta['kind']        = 'manual-first';
+			$meta['manual_kind'] = 'alt';
+			return $meta;
+		}
+		if ( 'Alt text looks like placeholder text or keyword stuffing' === $title ) {
+			$meta['group']       = 'alt-junk';
+			$meta['name']        = __( 'Descriptions that look like placeholder text', 'equalfix' );
+			$meta['problem']     = __( 'This image’s description does not read as a description of the image.', 'equalfix' );
+			$meta['why']         = __( 'Screen readers announce the words verbatim, so placeholder words and keyword lists are what visitors hear.', 'equalfix' );
+			$meta['kind']        = 'manual-first';
+			$meta['manual_kind'] = 'alt';
+			return $meta;
+		}
+		if ( 'Alt text is very long' === $title ) {
+			$meta['group']       = 'alt-overlong';
+			$meta['name']        = __( 'Descriptions that are too long', 'equalfix' );
+			$meta['problem']     = __( 'This image’s description is very long.', 'equalfix' );
+			$meta['why']         = __( 'Screen readers read the whole description aloud; a long one buries the page around it.', 'equalfix' );
+			$meta['kind']        = 'manual-first';
+			$meta['manual_kind'] = 'alt';
+			return $meta;
+		}
+		if ( 'Alt text repeats the image title' === $title || 'Alt text repeats the link text' === $title || 'Alt text repeats the figure caption' === $title ) {
+			$repeat_problems     = array(
+				'Alt text repeats the image title'    => __( 'This image’s description repeats its title word for word.', 'equalfix' ),
+				'Alt text repeats the link text'      => __( 'This image’s description repeats the text of the link around it.', 'equalfix' ),
+				'Alt text repeats the figure caption' => __( 'This image’s description repeats its figure caption word for word.', 'equalfix' ),
+			);
+			$meta['group']       = 'alt-repeat';
+			$meta['name']        = __( 'Descriptions that repeat nearby text', 'equalfix' );
+			$meta['problem']     = $repeat_problems[ $title ];
+			$meta['why']         = __( 'Screen-reader users hear the same words twice, and the description adds nothing.', 'equalfix' );
 			$meta['kind']        = 'manual-first';
 			$meta['manual_kind'] = 'alt';
 			return $meta;

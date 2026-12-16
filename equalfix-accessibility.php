@@ -3,7 +3,7 @@
  * Plugin Name:       EqualFix – AI Accessibility Auto-Fixer
  * Plugin URI:        https://equalfix.com
  * Description:       Helps improve your site's accessibility by detecting specific issues and applying safe, reversible fixes to the rendered HTML. Includes a full site audit, the free fix set, and per-fix-type preview and toggle controls.
- * Version:           1.23.0
+ * Version:           1.25.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            EqualFix
@@ -22,7 +22,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'EQUALFIX_VERSION', '1.23.0' );
+define( 'EQUALFIX_VERSION', '1.25.0' );
 define( 'EQUALFIX_FILE', __FILE__ );
 define( 'EQUALFIX_DIR', plugin_dir_path( __FILE__ ) );
 
@@ -167,6 +167,22 @@ class EqualFix_Accessibility {
 		if ( empty( $settings['enabled'] ) ) {
 			return false;
 		}
+		// Never inside a page builder (1.25.0, builder
+		// guard): one helper, consulted here so EVERY fix
+		// path inherits it — the tier filters above and
+		// filter_content() included. Before this build the
+		// buffered path's gate (should_buffer()) carried a
+		// partial builder test while this gate carried
+		// none, so a builder render flowing through
+		// the_content was fixed in exactly the contexts the
+		// buffer path refused to touch (reproduced on the
+		// scale rig against the shipped code: for the
+		// elementor-preview, et_fb, fl_builder and
+		// vc_action parameters should_buffer() refused
+		// while filter_content() still mutated).
+		if ( $this->is_builder_context() ) {
+			return false;
+		}
 		if ( isset( $_SERVER['HTTP_USER_AGENT'] ) && false !== strpos( $_SERVER['HTTP_USER_AGENT'], 'EqualFix-Accessibility-Audit' ) ) {
 			return false;
 		}
@@ -180,6 +196,49 @@ class EqualFix_Accessibility {
 			return false;
 		}
 		return true;
+	}
+
+	/**
+	 * Whether this request is a page-builder editing or
+	 * preview context (1.25.0, builder guard). The signals
+	 * are the builders' own: the request parameters their
+	 * front-end editors and preview iframes carry
+	 * (Elementor, Beaver Builder, WPBakery, Divi's Visual
+	 * Builder, Oxygen, Bricks), Elementor's editor/preview
+	 * mode objects, and Beaver Builder's own active test.
+	 * Deliberately NOT gated on a capability: fixes are
+	 * per-response, so a visitor who appends a builder
+	 * parameter only ever receives unmodified output for
+	 * their own response — there is nothing to protect by
+	 * asking who they are. Divi's ET_BUILDER constant is
+	 * deliberately not a signal: the Divi Builder plugin
+	 * defines it on every request it is active, builder or
+	 * not, so testing it would stand fixes down across
+	 * whole Divi sites; the Visual Builder's own requests
+	 * carry et_fb, which is tested.
+	 *
+	 * @return bool
+	 */
+	private function is_builder_context() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only builder detection; nothing is processed from these parameters.
+		foreach ( array( 'elementor-preview', 'fl_builder', 'vc_action', 'vc_editable', 'et_fb', 'ct_builder', 'bricks' ) as $param ) {
+			if ( isset( $_GET[ $param ] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- see above.
+				return true;
+			}
+		}
+		if ( class_exists( '\Elementor\Plugin' ) && isset( \Elementor\Plugin::$instance ) && is_object( \Elementor\Plugin::$instance ) ) {
+			$elementor = \Elementor\Plugin::$instance;
+			if ( isset( $elementor->editor ) && is_object( $elementor->editor ) && method_exists( $elementor->editor, 'is_edit_mode' ) && $elementor->editor->is_edit_mode() ) {
+				return true;
+			}
+			if ( isset( $elementor->preview ) && is_object( $elementor->preview ) && method_exists( $elementor->preview, 'is_preview_mode' ) && $elementor->preview->is_preview_mode() ) {
+				return true;
+			}
+		}
+		if ( class_exists( 'FLBuilderModel' ) && FLBuilderModel::is_builder_active() ) {
+			return true;
+		}
+		return false;
 	}
 
 	/**
@@ -383,16 +442,21 @@ class EqualFix_Accessibility {
 		if ( isset( $_SERVER['REQUEST_METHOD'] ) && ! in_array( $_SERVER['REQUEST_METHOD'], array( 'GET', 'HEAD' ), true ) ) {
 			return false;
 		}
-		// Never break page-builder / customizer editing sessions for editors.
+		// Never break page-builder editing sessions (1.25.0,
+		// builder guard): the same helper fixes_active()
+		// consults, so this gate and the the_content path
+		// refuse in exactly the same contexts. The builder
+		// parameter check used to sit behind an edit_posts
+		// capability gate; the helper drops it, because its
+		// signals are the builders' own and fixes are
+		// per-response (see is_builder_context()).
+		if ( $this->is_builder_context() ) {
+			return false;
+		}
+		// Never break customizer / post preview sessions for editors.
 		if ( current_user_can( 'edit_posts' ) ) {
 			if ( is_preview() || is_customize_preview() ) {
 				return false;
-			}
-			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only preview detection.
-			foreach ( array( 'elementor-preview', 'fl_builder', 'vc_action', 'et_fb' ) as $param ) {
-				if ( isset( $_GET[ $param ] ) ) {
-					return false;
-				}
 			}
 		}
 		// Respect page exclusions.

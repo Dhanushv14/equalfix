@@ -473,30 +473,45 @@ class EqualFix_Fixer {
 				// The attribute exists with a different (usually
 				// empty) value: replace it in place — inserting a
 				// duplicate attribute would be ignored by browsers,
-				// which honour the first occurrence.
+				// which honour the first occurrence. The splice
+				// span comes from the attribute scanner (1.24.0,
+				// ET-043): the shipped regex could match the
+				// attribute NAME inside an earlier attribute's
+				// quoted value (its whitespace lookbehind is
+				// satisfied inside the value) and splice the
+				// replacement into the middle of that value,
+				// corrupting the tag. The scanner reports
+				// exact spans, and the splice takes the FIRST
+				// occurrence's span: a browser honours the
+				// first of duplicate attributes (the HTML5
+				// rule), so the first occurrence is the one
+				// whose value the page will actually use.
+				// (The attribute MAP keeps the last
+				// occurrence instead — it mirrors the
+				// plugin's own DOM parser; see
+				// parse_tag_attrs().) A valueless attribute
+				// (<a aria-label title="…">) has a span too,
+				// so its replacement no longer drops (the
+				// WP7 case is covered by construction).
 				$tag_text = substr( $html, $target['start'], $target['end'] - $target['start'] );
-				// The attribute may be valueless in the source
-				// (<a aria-label title="…">): the value group is
-				// optional, or the replacement silently drops
-				// (WP7 Lovable-review find). The whitespace
-				// lookbehind anchors the match to a whole
-				// attribute name, never the tail of data-* names.
-				if ( preg_match( '/(?<=\s)' . preg_quote( $op['name'], '/' ) . '(?:\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'>]+))?/i', $tag_text, $am, PREG_OFFSET_CAPTURE ) ) {
-					$splices[] = array( $target['start'] + $am[0][1], strlen( $am[0][0] ), $op['name'] . '=' . $quoted );
+				$span     = null;
+				foreach ( $this->scan_tag_attrs( $tag_text )['attrs'] as $entry ) {
+					if ( $entry['name'] === strtolower( $op['name'] ) ) {
+						$span = $entry['span'];
+						break;
+					}
+				}
+				if ( null !== $span ) {
+					$splices[] = array( $target['start'] + $span[0], $span[1] - $span[0], $op['name'] . '=' . $quoted );
 				}
 				continue;
 			}
-			$insert_at = $target['end'] - 1;
-			if ( $target['self_closing'] ) {
-				// Insert BEFORE the slash, wherever it sits:
-				// "/>" and " />" both place it at end-2, but a
-				// gapped "/ >" tail is longer (WP7 hardening).
-				$tag_text = substr( $html, $target['start'], $target['end'] - $target['start'] );
-				if ( preg_match( '/\/\s*>$/', $tag_text, $sm ) ) {
-					$insert_at = $target['end'] - strlen( $sm[0] );
-				}
-			}
-			$splices[] = array( $insert_at, 0, ' ' . $op['name'] . '=' . $quoted );
+			// Insert at the scanner's offset: before the
+			// closing bracket, or before the self-closing
+			// slash wherever it sits ("/>", " />" and a gapped
+			// "/ >" tail alike).
+			$insert_at   = isset( $target['insert_at'] ) ? (int) $target['insert_at'] : $target['end'] - 1;
+			$splices[]   = array( $insert_at, 0, ' ' . $op['name'] . '=' . $quoted );
 		}
 		if ( empty( $splices ) ) {
 			return null;
@@ -689,38 +704,168 @@ class EqualFix_Fixer {
 				continue;
 			}
 			$tag_text = substr( $html, $start, $i - $start + 1 );
-			$out[]    = array(
+			// The self-closing determination and the insert
+			// offset come from the attribute scanner (1.24.0),
+			// not from a trailing-pattern test on the tag
+			// text: in `<img src=x.jpg/>` the slash is value
+			// data, not a self-closing marker, and only the
+			// scanner knows that.
+			$scan  = $this->scan_tag_attrs( $tag_text );
+			$out[] = array(
 				'attrs'        => $this->parse_tag_attrs( $tag_text ),
 				'start'        => $start,
 				'end'          => $i + 1,
-				'self_closing' => (bool) preg_match( '/\/\s*>$/', $tag_text ),
+				'self_closing' => $scan['self_closing'],
+				'insert_at'    => $start + $scan['insert_at'],
 			);
 		}
 		return $out;
 	}
 
 	/**
+	 * Scan a source tag's attributes with a quote-aware
+	 * character scanner (1.24.0, ET-043).
+	 *
+	 * The scanner follows the HTML5 attribute states: a
+	 * quoted value ends only at its own quote character (so
+	 * an attribute NAME inside an earlier attribute's quoted
+	 * value is data, never an attribute); an unquoted value
+	 * ends at whitespace or the closing bracket (so a quote
+	 * or a slash inside it is data: `<img src=a"b.jpg` has
+	 * ONE value, a"b.jpg, and in `<img src=x.jpg/>` the
+	 * slash belongs to the value, it does not self-close
+	 * the tag). This is the same tokenisation the DOM
+	 * parser (Masterminds HTML5) applies, so the map built
+	 * from this scanner and the spans it reports always
+	 * agree with each other and with the DOM. The shipped
+	 * regex tokeniser disagreed with the DOM, and with the
+	 * splice regex in apply_ops(), on duplicate attributes
+	 * (map: last wins; DOM: first wins) and on quotes inside
+	 * unquoted values — which is how a fix could splice
+	 * replacement text into the middle of an unrelated
+	 * attribute's value and corrupt the tag.
+	 *
+	 * Each entry: name (lowercased), value (string, or null
+	 * for a valueless attribute), span [start, end) covering
+	 * the attribute exactly as written (name through the
+	 * end of its value, closing quote included) — the span
+	 * apply_ops() splices over when replacing a value in
+	 * place.
+	 *
+	 * The return also carries the tag tail: after the last
+	 * attribute (or the tag name), skipping whitespace, a
+	 * '/' marks the tag self-closing and 'insert_at' is
+	 * that slash's offset; otherwise 'insert_at' is the
+	 * closing bracket's offset. An inserted attribute goes
+	 * at 'insert_at'.
+	 *
+	 * @param string $tag_text Full tag text, e.g. '<img src="x">'.
+	 * @return array{attrs: array<int,array{name:string,value:?string,span:array{0:int,1:int}}>, self_closing: bool, insert_at: int}
+	 */
+	private function scan_tag_attrs( $tag_text ) {
+		$attrs = array();
+		$len   = strlen( $tag_text );
+		$i     = 0;
+		if ( $i < $len && '<' === $tag_text[ $i ] ) {
+			$i++;
+		}
+		// Tag name: runs to whitespace, '/' or '>'.
+		while ( $i < $len && ! ctype_space( $tag_text[ $i ] ) && '/' !== $tag_text[ $i ] && '>' !== $tag_text[ $i ] ) {
+			$i++;
+		}
+		$name_end = $i;
+		while ( $i < $len ) {
+			while ( $i < $len && ctype_space( $tag_text[ $i ] ) ) {
+				$i++;
+			}
+			if ( $i >= $len || '>' === $tag_text[ $i ] || '/' === $tag_text[ $i ] ) {
+				break; // End of the tag, or its self-closing tail.
+			}
+			$start = $i;
+			while ( $i < $len && ! ctype_space( $tag_text[ $i ] ) && '=' !== $tag_text[ $i ] && '/' !== $tag_text[ $i ] && '>' !== $tag_text[ $i ] ) {
+				$i++;
+			}
+			if ( $i === $start ) {
+				$i++; // A stray character (e.g. '='): skip it, never loop.
+				continue;
+			}
+			$name  = strtolower( substr( $tag_text, $start, $i - $start ) );
+			$value = null;
+			$j     = $i;
+			while ( $j < $len && ctype_space( $tag_text[ $j ] ) ) {
+				$j++;
+			}
+			if ( $j < $len && '=' === $tag_text[ $j ] ) {
+				$j++;
+				while ( $j < $len && ctype_space( $tag_text[ $j ] ) ) {
+					$j++;
+				}
+				if ( $j < $len && ( '"' === $tag_text[ $j ] || "'" === $tag_text[ $j ] ) ) {
+					$quote  = $tag_text[ $j ];
+					$j++;
+					$vstart = $j;
+					while ( $j < $len && $tag_text[ $j ] !== $quote ) {
+						$j++;
+					}
+					$value = substr( $tag_text, $vstart, $j - $vstart );
+					if ( $j < $len ) {
+						$j++; // The closing quote.
+					}
+				} else {
+					$vstart = $j;
+					while ( $j < $len && ! ctype_space( $tag_text[ $j ] ) && '>' !== $tag_text[ $j ] ) {
+						$j++;
+					}
+					$value = substr( $tag_text, $vstart, $j - $vstart );
+				}
+				$i = $j;
+			}
+			$attrs[] = array(
+				'name'  => $name,
+				'value' => $value,
+				'span'  => array( $start, $i ),
+			);
+		}
+		$tail_from = $attrs ? $attrs[ count( $attrs ) - 1 ]['span'][1] : $name_end;
+		$k         = $tail_from;
+		while ( $k < $len && ctype_space( $tag_text[ $k ] ) ) {
+			$k++;
+		}
+		$self_closing = ( $k < $len && '/' === $tag_text[ $k ] );
+		return array(
+			'attrs'        => $attrs,
+			'self_closing' => $self_closing,
+			'insert_at'    => $self_closing ? $k : max( 0, $len - 1 ),
+		);
+	}
+
+	/**
 	 * Parse a source tag's attributes (name => value, names lowered).
+	 *
+	 * Built on scan_tag_attrs() (1.24.0). Duplicate attributes:
+	 * the LAST occurrence wins in this map, because the map's
+	 * job is to mirror the plugin's own DOM, and the vendored
+	 * Masterminds parser keeps the last duplicate (verified
+	 * against the shipped parser during the 1.24.0 build:
+	 * parsing <img alt="first" alt="second"> yields a DOM
+	 * whose alt is "second" — the plan for this batch assumed
+	 * the parser followed the HTML5 spec's first-wins rule;
+	 * it does not, and a first-wins map made descriptor
+	 * matching fail on duplicate-attribute tags, silently
+	 * skipping their fixes). Browsers DO follow first-wins,
+	 * which is why apply_ops() splices the FIRST occurrence:
+	 * the map answers "which source tag is this DOM element"
+	 * (the DOM's view), the splice answers "which occurrence
+	 * will a browser honour" (the browser's view). A
+	 * valueless attribute maps to ''.
 	 *
 	 * @param string $tag_text Full tag text, e.g. '<img src="x">'.
 	 * @return array<string,string>
 	 */
 	private function parse_tag_attrs( $tag_text ) {
 		$attrs = array();
-		if ( preg_match_all( '/([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+)))?/', $tag_text, $m, PREG_SET_ORDER ) ) {
-			foreach ( $m as $i => $a ) {
-				if ( 0 === $i ) {
-					continue; // The tag name itself.
-				}
-				$value = '';
-				foreach ( array( 2, 3, 4 ) as $g ) {
-					if ( isset( $a[ $g ] ) && '' !== $a[ $g ] ) {
-						$value = $a[ $g ];
-						break;
-					}
-				}
-				$attrs[ strtolower( $a[1] ) ] = $value;
-			}
+		foreach ( $this->scan_tag_attrs( $tag_text )['attrs'] as $entry ) {
+			$attrs[ $entry['name'] ] = null === $entry['value'] ? '' : $entry['value'];
 		}
 		return $attrs;
 	}
